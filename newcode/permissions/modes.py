@@ -12,12 +12,6 @@ from newcode.permissions.types import (
 )
 
 
-SAFE_QUERY_COMMANDS = (
-    re.compile(r"^\s*git\s+(?:status|log|diff|show|branch)(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*(?:dir|pwd|echo)(?:\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*get-childitem(?:\s|$)", re.IGNORECASE),
-)
-
 HIGH_RISK_COMMANDS = (
     re.compile(r"\bsudo\b", re.IGNORECASE),
     re.compile(r"\brm\b(?=[^|;&\n\r]*-[^\s]*r)(?=[^|;&\n\r]*-[^\s]*f)", re.IGNORECASE),
@@ -67,8 +61,8 @@ def _assess_command_risk(request: PermissionRequest) -> RiskLevel:
         return RiskLevel.MEDIUM
     if any(pattern.search(command) for pattern in HIGH_RISK_COMMANDS):
         return RiskLevel.HIGH
-    if any(pattern.search(command) for pattern in SAFE_QUERY_COMMANDS):
-        return RiskLevel.LOW
+    # 不凭命令前缀推断整条 shell 命令安全：连接符、管道、重定向及
+    # 嵌套执行都可能改变其效果。没有完整、安全的 shell 解析器时保守确认。
     return RiskLevel.MEDIUM
 
 

@@ -233,6 +233,9 @@ def test_cli_confirmer_can_deny():
     assert "风险: medium" in output.getvalue()
     assert "层级: permission_mode" in output.getvalue()
     assert "参数: relative_path=notes.txt" in output.getvalue()
+    assert "本会话允许:" in output.getvalue()
+    assert "相对路径完全相同" in output.getvalue()
+    assert "不是目录或任务级授权" in output.getvalue()
     assert recorder.prompts == ["是否允许？[n] 拒绝 / [o] 仅本次允许 / [s] 本会话允许: "]
 
 

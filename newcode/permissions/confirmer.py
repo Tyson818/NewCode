@@ -13,6 +13,7 @@ from newcode.permissions.types import (
     PermissionRequest,
     RiskLevel,
 )
+from newcode.permissions.session import session_allow_scope_description
 
 
 class PermissionConfirmer(Protocol):
@@ -106,6 +107,7 @@ class CliPermissionConfirmer:
         summary = _summarize_args(request)
         if summary:
             print(f"  参数: {summary}", file=self.output)
+        print(f"  本会话允许: {session_allow_scope_description(request)}", file=self.output)
 
 
 def _summarize_args(request: PermissionRequest) -> str:

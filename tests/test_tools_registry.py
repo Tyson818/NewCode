@@ -80,10 +80,21 @@ def test_run_command_schema_guides_windows_commands():
 
     assert "Windows" in description
     assert "dir" in description
-    assert "Get-ChildItem" in description
+    assert "COMSPEC" in description
+    assert "powershell.exe -NoLogo -NoProfile -NonInteractive -Command" in description
+    assert "PowerShell 专属语法不得直接交给 cmd.exe" in description
+    assert "Get-ChildItem" not in description
     assert "不要默认使用 ls" in description
     assert "Windows" in command_description
     assert "dir" in command_description
+
+
+def test_shell_label_uses_the_effective_comspec_not_the_parent_terminal():
+    from newcode.tools.command_tool import _shell_label
+
+    assert "COMSPEC" in _shell_label(platform_name="nt", comspec=r"C:\Windows\System32\cmd.exe")
+    assert "cmd.exe" in _shell_label(platform_name="nt", comspec=r"C:\Windows\System32\cmd.exe")
+    assert "PowerShell" not in _shell_label(platform_name="nt", comspec=r"C:\Windows\System32\cmd.exe")
 
 
 def test_find_files_schema_guides_file_listing():

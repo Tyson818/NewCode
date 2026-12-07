@@ -13,7 +13,7 @@ from newcode.agent import (
     AgentUsage,
     StreamingTurnCollector,
 )
-from newcode.providers.base import ProviderError, TextDelta, ToolCallEvent
+from newcode.providers.base import FinishReasonEvent, ProviderError, TextDelta, ToolCallEvent
 from newcode.tools.types import ToolCall, ToolResult
 
 
@@ -112,3 +112,12 @@ def test_collector_does_not_leak_dsml_when_provider_emits_tool_call_event():
     assert "DSML" not in "".join(
         event.text for event in events if isinstance(event, AgentTextDelta)
     )
+
+
+def test_collector_preserves_provider_finish_reason():
+    collector = StreamingTurnCollector()
+
+    events = list(collector.consume([TextDelta("final"), FinishReasonEvent("stop")]))
+
+    assert events == [AgentTextDelta("final")]
+    assert collector.result.finish_reason == "stop"

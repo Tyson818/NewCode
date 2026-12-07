@@ -135,9 +135,11 @@ def test_permission_denial_and_unhandled_exception_submit_nothing(tmp_path: Path
         memory_service=memory,
         prompt_builder=ExplodingPromptBuilder(),
     )
-    with pytest.raises(RuntimeError, match="boom"):
-        list(loop.run("exception"))
+    stopped = list(loop.run("exception"))[-1]
 
+    assert isinstance(stopped, AgentStopped)
+    assert stopped.reason is StopReason.INTERNAL_ERROR
+    assert "boom" not in stopped.message
     assert denied[-1].reason is StopReason.TOOL_ERROR_LIMIT
     assert tool.calls == 0
     assert memory.calls == []

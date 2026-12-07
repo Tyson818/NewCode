@@ -15,6 +15,8 @@ class ChatMessage:
     content: str | None
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
+    message_id: str | None = None
+    request_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.role not in ("system", "user", "assistant", "tool"):
@@ -23,6 +25,9 @@ class ChatMessage:
             raise TypeError("消息内容必须是字符串或 None")
         if self.role == "tool" and not self.tool_call_id:
             raise ValueError("tool 消息必须包含 tool_call_id")
+        for value in (self.message_id, self.request_id):
+            if value is not None and (not isinstance(value, str) or not 1 <= len(value) <= 128):
+                raise ValueError("消息身份字段无效")
 
 
 @dataclass

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from newcode.agent.events import AgentEvent, AgentTextDelta, AgentUsage
-from newcode.providers.base import ProviderError, ProviderEvent, TextDelta, ToolCallEvent
+from newcode.providers.base import FinishReasonEvent, ProviderError, ProviderEvent, TextDelta, ToolCallEvent
 from newcode.tools.types import ToolCall
 
 
@@ -15,6 +15,7 @@ class AgentTurnResult:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: Any | None = None
     provider_error: Exception | None = None
+    finish_reason: str | None = None
 
 
 class StreamingTurnCollector:
@@ -23,6 +24,7 @@ class StreamingTurnCollector:
         self._tool_calls: list[ToolCall] = []
         self._usage: Any | None = None
         self._provider_error: Exception | None = None
+        self._finish_reason: str | None = None
 
     def consume(self, provider_events: Iterable[ProviderEvent]) -> Iterator[AgentEvent]:
         try:
@@ -34,6 +36,10 @@ class StreamingTurnCollector:
 
                 if isinstance(event, ToolCallEvent):
                     self._tool_calls.extend(event.tool_calls)
+                    continue
+
+                if isinstance(event, FinishReasonEvent):
+                    self._finish_reason = event.finish_reason
                     continue
 
                 usage = _extract_usage(event)
@@ -50,6 +56,7 @@ class StreamingTurnCollector:
             tool_calls=list(self._tool_calls),
             usage=self._usage,
             provider_error=self._provider_error,
+            finish_reason=self._finish_reason,
         )
 
 

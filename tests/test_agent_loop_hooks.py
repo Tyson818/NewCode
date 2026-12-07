@@ -300,8 +300,8 @@ def test_async_before_model_injection_missed_first_request_then_used_once(tmp_pa
             super().__init__(**kwargs)
             self.prompt_ready = Event()
 
-        def _perform(self, rule, context, generation):
-            result = super()._perform(rule, context, generation)
+        def _perform(self, rule, context, generation, **kwargs):
+            result = super()._perform(rule, context, generation, **kwargs)
             if rule.id == "async_prompt":
                 self.prompt_ready.set()
             return result
@@ -386,8 +386,12 @@ def test_cancel_provider_error_and_unhandled_exception_events(tmp_path):
 
     broken, broken_engine, broken_runner = _loop(tmp_path, Provider([]))
     broken.prompt_builder = BrokenBuilder()
-    with pytest.raises(RuntimeError):
-        list(broken.run("boom"))
+    stopped = list(broken.run("boom"))[-1]
+    assert isinstance(stopped, AgentStopped)
+    assert stopped.reason.value == "internal_error"
+    assert stopped.iteration == 1
+    assert stopped.max_iterations == broken.config.max_iterations
+    assert "secret-value" not in stopped.message
     assert HookEvent.TURN_EXCEPTION in [event for event, _, _ in broken_engine.trace]
     broken_runner.shutdown()
 

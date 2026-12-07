@@ -106,10 +106,16 @@ def test_stable_prompt_reinforces_tool_usage_rules():
     assert "列文件优先使用 find_files" in stable_prompt.content
     assert "Windows" in stable_prompt.content
     assert "dir" in stable_prompt.content
-    assert "Get-ChildItem" in stable_prompt.content
+    assert "COMSPEC" in stable_prompt.content
+    assert "PowerShell 专属命令直接交给 cmd.exe" in stable_prompt.content
+    assert "必须显式调用 `powershell.exe" in stable_prompt.content
+    assert "同一请求中复用仍有效的只读结果" in stable_prompt.content
+    assert "真实工具失败必须保留" in stable_prompt.content
     assert "不要默认使用 ls" in stable_prompt.content
     assert "不要伪造工具结果" in stable_prompt.content
     assert "工具失败后要根据结构化错误调整" in stable_prompt.content
+    assert "只有对应工具结果明确显示 ok=true" in stable_prompt.content
+    assert "不得根据工具调用、用户要求或此前口头承诺推断操作成功" in stable_prompt.content
 
 
 def test_stable_prompt_contains_permission_system_reminder():

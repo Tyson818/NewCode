@@ -4,6 +4,8 @@ import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+import pytest
+
 from newcode.agent import (
     AgentFinalAnswer,
     AgentLoop,
@@ -223,6 +225,47 @@ def test_confirmation_refused_does_not_execute_tool(tmp_path):
     assert events[-1] == AgentFinalAnswer("retry")
     assert tool_errors(events)[0].code == "permission_denied"
     assert tool_errors(events)[0].details["permission_layer"] == "hitl_confirmation"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "dir & echo harmless",
+        "git status | findstr branch",
+        "Get-ChildItem > listing.txt",
+        "pwd; powershell.exe -NoProfile -Command 'Write-Output harmless'",
+    ],
+)
+def test_shell_prefix_with_composition_is_confirmed_before_executor(tmp_path, command):
+    # RecordingTool 是 fake executor；危险/组合命令不会被实际启动。
+    tool = RecordingTool("run_command")
+    confirmer = FakeConfirmer(
+        [ConfirmationResult(False, ConfirmationScope.ONCE, "refused")]
+    )
+    provider = FakeProvider(
+        [
+            [ToolCallEvent([tool_call("run_command", "call_1", {"command": command})])],
+            [TextDelta("permission denied")],
+        ]
+    )
+    loop = make_loop(
+        provider,
+        tmp_path,
+        registry=make_registry(tool),
+        permission_manager=PermissionManager(
+            mode=PermissionMode.DEFAULT,
+            confirmer=confirmer,
+        ),
+    )
+
+    events = list(loop.run("inspect command"))
+
+    assert tool.calls == []
+    assert len(confirmer.calls) == 1
+    assert confirmer.calls[0][0] == "run_command"
+    assert confirmer.calls[0][1] == command
+    assert tool_errors(events)[0].code == "permission_denied"
 
 
 def test_permission_allow_executes_tool(tmp_path):

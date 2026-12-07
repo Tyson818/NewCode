@@ -22,6 +22,22 @@ $env:DEEPSEEK_API_KEY = "<your-api-key>"
 请概述当前项目的目录结构，并指出 Python 程序入口。
 ```
 
+### 网页入口
+
+上面的安装命令同时安装 Uvicorn 和 WebSocket 后端 `wsproto`，无需单独安装 WebSocket 包。需要使用 `uv.lock` 的版本时，也可在项目根目录运行 `uv sync --locked`。
+
+首次使用网页界面时，在项目根目录构建前端（需要 Node.js 和 npm）：
+
+```powershell
+Push-Location web-ui
+npm ci
+npm run build
+Pop-Location
+.\.venv\Scripts\newcode.exe --web --config .\config.yaml
+```
+
+打开终端显示的本机地址（默认 `http://127.0.0.1:8765`），在页面输入同一终端显示的访问令牌。使用 `--web-port` 可指定其他本机端口。Python 安装提供 Web 服务和 WebSocket 协议支持，网页静态文件由上述构建步骤生成。
+
 ## 主要功能
 
 - **基础工具：** `read_file`、`write_file`、`replace_in_file`、`find_files`、`search_code` 和 `run_command`。工具经 AgentLoop 调度；文件访问受 workspace 路径检查约束，带副作用的调用还受 Plan/Do 与 Permission gate 约束。

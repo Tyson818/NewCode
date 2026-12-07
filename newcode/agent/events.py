@@ -42,6 +42,7 @@ class AgentIterationStarted:
 @dataclass(frozen=True)
 class AgentFinalAnswer:
     content: str
+    finish_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,8 @@ class AgentStopped:
     reason: Any
     message: str
     iteration: int | None = None
+    finish_reason: str | None = None
+    max_iterations: int | None = None
 
 
 @dataclass(frozen=True)

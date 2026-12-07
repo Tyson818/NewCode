@@ -7,7 +7,7 @@ import pytest
 
 from newcode.config import AppConfig
 from newcode.providers import deepseek
-from newcode.providers.base import ProviderError, TextDelta
+from newcode.providers.base import FinishReasonEvent, ProviderError, TextDelta
 from newcode.providers.deepseek import DeepSeekProvider, message_to_provider_dict
 from newcode.session import ChatMessage
 from newcode.tools.types import ToolCall
@@ -31,9 +31,9 @@ class FakeClient:
         self.chat = SimpleNamespace(completions=completions)
 
 
-def chunk(content=None):
+def chunk(content=None, finish_reason=None):
     return SimpleNamespace(
-        choices=[SimpleNamespace(delta=SimpleNamespace(content=content, tool_calls=None))]
+        choices=[SimpleNamespace(delta=SimpleNamespace(content=content, tool_calls=None), finish_reason=finish_reason)]
     )
 
 
@@ -94,6 +94,17 @@ def test_provider_yields_text_deltas():
     assert list(provider.stream_chat([ChatMessage(role="user", content="hi")])) == [
         TextDelta("你"),
         TextDelta("好"),
+    ]
+
+
+def test_provider_preserves_final_finish_reason_without_exposing_sdk_chunk():
+    completions = FakeCompletions(result=[chunk("完整回答", finish_reason=None), chunk(None, finish_reason="stop")])
+    provider = DeepSeekProvider(
+        AppConfig(model="deepseek-chat"), api_key="secret", client=FakeClient(completions),
+    )
+
+    assert list(provider.stream_chat([ChatMessage(role="user", content="hi")])) == [
+        TextDelta("完整回答"), FinishReasonEvent("stop"),
     ]
 
 
