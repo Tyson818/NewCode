@@ -14,9 +14,11 @@ REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}\Z", re.ASCII)
 
 
 class ProtocolError(ValueError):
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, request_id: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        # 只有符合固定 request_id 语法的值才可用于把拒绝反馈关联到等待中的 UI 操作。
+        self.request_id = request_id if isinstance(request_id, str) and REQUEST_ID_RE.fullmatch(request_id) else None
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,15 @@ class ClientMessage:
 _FIELDS = {
     "auth": {"type", "token"},
     "turn.submit": {"type", "request_id", "text"},
+    "session.list": {"type", "request_id"},
+    "session.rename": {"type", "request_id", "session_id", "title"},
+    "session.reorder": {"type", "request_id", "session_id", "before_session_id"},
+    "session.trash.list": {"type", "request_id"},
+    "session.trash": {"type", "request_id", "session_id"},
+    "session.trash.restore": {"type", "request_id", "session_id"},
+    "session.trash.delete": {"type", "request_id", "session_id"},
+    "session.trash.delete_many": {"type", "request_id", "session_ids"},
+    "session.trash.empty": {"type", "request_id"},
     "permission.respond": {"type", "request_id", "confirmation_id", "tool_call_id", "choice"},
     "turn.cancel": {"type", "request_id"},
     "connection.ping": {"type"},
@@ -36,6 +47,14 @@ _FIELDS = {
 _SERVER_FIELDS = {
     "connection.ready": ({"protocol_version", "busy", "active_request_id"}, {"protocol_version", "busy"}),
     "session.snapshot": ({"session_id", "mode", "busy", "messages", "tool_records", "history_truncated"}, {"session_id", "mode", "busy", "messages", "tool_records", "history_truncated"}),
+    "session.listed": ({"sessions", "truncated"}, {"sessions", "truncated"}),
+    "session.trash_listed": ({"sessions", "truncated", "total_count"}, {"sessions", "truncated", "total_count"}),
+    "session.reordered": ({"session_id"}, {"session_id"}),
+    "session.renamed": ({"session_id", "title"}, {"session_id", "title"}),
+    "session.trashed": ({"session_id"}, {"session_id"}),
+    "session.trash.restored": ({"session_id"}, {"session_id"}),
+    "session.trash.deleted": ({"total_count", "deleted_count", "failed_count", "deleted_session_ids", "failed", "truncated"},
+                               {"total_count", "deleted_count", "failed_count", "deleted_session_ids", "failed", "truncated"}),
     "session.state": ({"busy", "mode", "cancel_requested", "active_request_id", "end_reason", "message_id", "output_bytes", "output_sha256", "finish_reason"}, {"busy"}),
     "turn.accepted": (set(), set()),
     "turn.rejected": ({"code"}, {"code"}),
@@ -60,7 +79,8 @@ _SERVER_FIELDS = {
 _REQUEST_SCOPED_EVENTS = {
     "turn.accepted", "turn.rejected", "message.user", "assistant.delta", "assistant.final",
     "tool.started", "tool.finished", "tool.error", "permission.required", "permission.accepted", "permission.resolved",
-    "command.output", "command.error", "turn.stopped",
+    "command.output", "command.error", "turn.stopped", "session.listed", "session.trash_listed",
+    "session.reordered", "session.renamed", "session.trashed", "session.trash.restored", "session.trash.deleted",
 }
 
 
@@ -76,7 +96,7 @@ def parse_client_message(raw: str) -> ClientMessage:
     message_type = value.get("type")
     allowed = _FIELDS.get(message_type) if isinstance(message_type, str) else None
     if allowed is None or set(value) != allowed:
-        raise ProtocolError("web_message_invalid")
+        raise ProtocolError("web_message_invalid", request_id=_safe_request_id(value))
     if message_type == "auth":
         if not isinstance(value["token"], str) or not 16 <= len(value["token"]) <= 256:
             raise ProtocolError("web_auth_required")
@@ -86,6 +106,31 @@ def parse_client_message(raw: str) -> ClientMessage:
             raise ProtocolError("web_message_invalid")
         if len(value["text"]) > MAX_INPUT_CHARS:
             raise ProtocolError("web_input_too_large")
+    elif message_type == "session.list":
+        _validate_request_id(value["request_id"])
+    elif message_type in {"session.rename", "session.reorder", "session.trash", "session.trash.restore",
+                          "session.trash.delete", "session.trash.list", "session.trash.empty",
+                          "session.trash.delete_many"}:
+        _validate_request_id(value["request_id"])
+        for key in ("session_id", "before_session_id"):
+            if key in value and value[key] is not None and (
+                not isinstance(value[key], str) or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", value[key]) is None
+            ):
+                raise ProtocolError("web_message_invalid", request_id=_safe_request_id(value))
+        if "session_id" in value and not isinstance(value["session_id"], str):
+            raise ProtocolError("web_message_invalid", request_id=_safe_request_id(value))
+        if message_type == "session.rename" and (
+            not isinstance(value.get("title"), str) or not value["title"].strip()
+            or len(value["title"]) > 64
+            or any(ord(character) < 32 or ord(character) == 127 for character in value["title"])
+        ):
+            raise ProtocolError("web_message_invalid", request_id=_safe_request_id(value))
+        if "session_ids" in value:
+            ids = value["session_ids"]
+            if (not isinstance(ids, list) or not 1 <= len(ids) <= 256
+                    or any(not isinstance(item, str) or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", item) is None for item in ids)
+                    or len(set(ids)) != len(ids)):
+                raise ProtocolError("web_message_invalid", request_id=_safe_request_id(value))
     elif message_type == "permission.respond":
         _validate_request_id(value["request_id"])
         for key in ("confirmation_id", "tool_call_id"):
@@ -101,6 +146,13 @@ def parse_client_message(raw: str) -> ClientMessage:
 def _validate_request_id(value: object) -> None:
     if not isinstance(value, str) or not REQUEST_ID_RE.fullmatch(value):
         raise ProtocolError("request_id_invalid")
+
+
+def _safe_request_id(value: dict[str, Any]) -> str | None:
+    """从已解析对象中仅提取可安全回显的关联 ID，不放宽字段校验。"""
+
+    request_id = value.get("request_id")
+    return request_id if isinstance(request_id, str) and REQUEST_ID_RE.fullmatch(request_id) else None
 
 
 def _unique_object(pairs):
@@ -149,6 +201,59 @@ class EventSequencer:
 def _valid_server_payload(event_type: str, payload: dict[str, Any]) -> bool:
     """校验 Web 端身份、长度和终态元数据，避免不完整事件进入序列。"""
 
+    if event_type == "session.listed":
+        rows = payload.get("sessions")
+        if not isinstance(rows, list) or len(rows) > 256 or type(payload.get("truncated")) is not bool:
+            return False
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"session_id", "title", "updated_at", "message_count"}:
+                return False
+            if (not isinstance(row.get("session_id"), str)
+                    or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", row["session_id"]) is None
+                    or not isinstance(row.get("title"), str) or len(row["title"]) > 120
+                    or not isinstance(row.get("updated_at"), str) or len(row["updated_at"]) > 64
+                    or type(row.get("message_count")) is not int or row["message_count"] < 0):
+                return False
+        return True
+    if event_type == "session.trash_listed":
+        rows = payload.get("sessions")
+        if (not isinstance(rows, list) or len(rows) > 256 or type(payload.get("truncated")) is not bool
+                or type(payload.get("total_count")) is not int or payload["total_count"] < len(rows)):
+            return False
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"session_id", "title", "deleted_at", "message_count"}:
+                return False
+            if (not isinstance(row.get("session_id"), str)
+                    or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", row["session_id"]) is None
+                    or not isinstance(row.get("title"), str) or len(row["title"]) > 64
+                    or not isinstance(row.get("deleted_at"), str) or len(row["deleted_at"]) > 64
+                    or type(row.get("message_count")) is not int or row["message_count"] < 0):
+                return False
+        return True
+    if event_type == "session.trash.deleted":
+        for key in ("total_count", "deleted_count", "failed_count"):
+            if type(payload.get(key)) is not int or payload[key] < 0:
+                return False
+        if type(payload.get("truncated")) is not bool:
+            return False
+        deleted = payload.get("deleted_session_ids")
+        failed = payload.get("failed")
+        if (not isinstance(deleted, list) or len(deleted) > 256 or not isinstance(failed, list) or len(failed) > 256
+                or any(not isinstance(item, str) or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", item) is None for item in deleted)):
+            return False
+        for item in failed:
+            if (not isinstance(item, dict) or set(item) != {"session_id", "code"}
+                    or not isinstance(item["session_id"], str)
+                    or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", item["session_id"]) is None
+                    or not isinstance(item["code"], str) or len(item["code"]) > 64):
+                return False
+        return payload["deleted_count"] + payload["failed_count"] == payload["total_count"]
+    if event_type == "session.renamed":
+        return (isinstance(payload.get("session_id"), str)
+                and re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", payload["session_id"]) is not None
+                and isinstance(payload.get("title"), str)
+                and 1 <= len(payload["title"]) <= 64
+                and payload["title"].strip() == payload["title"])
     if event_type == "session.state":
         return (
             isinstance(payload.get("busy"), bool)

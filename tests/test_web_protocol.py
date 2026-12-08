@@ -20,6 +20,17 @@ def test_protocol_accepts_fixed_messages_and_rejects_extra_fields():
         parse_client_message('{"type":"permission.respond","request_id":"r","confirmation_id":"c","tool_call_id":"t","choice":[]}')
 
 
+def test_invalid_fixed_schema_carries_only_safe_request_id_for_rejection_feedback():
+    with pytest.raises(ProtocolError, match="web_message_invalid") as caught:
+        parse_client_message('{"type":"session.trash","request_id":"trash-1",'
+                             '"session_id":"20261208-120000-ab12","path":"C:/private"}')
+    assert caught.value.request_id == "trash-1"
+    with pytest.raises(ProtocolError, match="web_message_invalid") as invalid_id:
+        parse_client_message('{"type":"session.trash","request_id":"../secret",'
+                             '"session_id":"20261208-120000-ab12","path":"C:/private"}')
+    assert invalid_id.value.request_id is None
+
+
 def test_protocol_bounds_input_and_validates_request_id():
     with pytest.raises(ProtocolError, match="request_id_invalid"):
         parse_client_message('{"type":"turn.submit","request_id":"../x","text":"x"}')
@@ -27,6 +38,89 @@ def test_protocol_bounds_input_and_validates_request_id():
         parse_client_message(json.dumps({"type": "turn.submit", "request_id": "r", "text": "x" * 16_001}))
     with pytest.raises(ProtocolError, match="web_input_too_large"):
         parse_client_message(" " * (64 * 1024 + 1))
+
+
+def test_session_list_request_and_response_are_correlated_and_strict():
+    assert parse_client_message('{"type":"session.list","request_id":"list-1"}').type == "session.list"
+    with pytest.raises(ProtocolError, match="request_id_invalid"):
+        parse_client_message('{"type":"session.list","request_id":"../bad"}')
+    sequencer = EventSequencer()
+    event = sequencer.envelope("session.listed", {
+        "sessions": [{"session_id": "20261208-120000-ab12", "title": "已归档会话",
+                      "updated_at": "2026-12-08T12:00:00+00:00", "message_count": 3}],
+        "truncated": False,
+    }, request_id="list-1", session_id="20261208-120001-cd34")
+    assert event["request_id"] == "list-1"
+    assert event["payload"]["sessions"][0]["message_count"] == 3
+    for rows in (
+        [{"session_id": "../../outside", "title": "x", "updated_at": "now", "message_count": 0}],
+        [{"session_id": "20261208-120000-ab12", "title": "x", "updated_at": "now", "message_count": True}],
+    ):
+        with pytest.raises(ProtocolError, match="web_message_invalid"):
+            sequencer.envelope("session.listed", {"sessions": rows, "truncated": False},
+                               request_id="list-1", session_id="20261208-120001-cd34")
+    with pytest.raises(ProtocolError, match="web_message_invalid"):
+        sequencer.envelope("session.listed", {"sessions": [], "truncated": False})
+
+
+def test_session_reorder_and_trash_protocol_accepts_only_ids_and_bounded_results():
+    for message in (
+        {"type": "session.rename", "request_id": "n1", "session_id": "20261208-120000-ab12", "title": "新标题"},
+        {"type": "session.reorder", "request_id": "o1", "session_id": "20261208-120000-ab12", "before_session_id": None},
+        {"type": "session.trash.list", "request_id": "t1"},
+        {"type": "session.trash", "request_id": "t2", "session_id": "20261208-120000-ab12"},
+        {"type": "session.trash.restore", "request_id": "t3", "session_id": "20261208-120000-ab12"},
+        {"type": "session.trash.delete", "request_id": "t4", "session_id": "20261208-120000-ab12"},
+        {"type": "session.trash.delete_many", "request_id": "t5", "session_ids": ["20261208-120000-ab12"]},
+        {"type": "session.trash.empty", "request_id": "t6"},
+    ):
+        assert parse_client_message(json.dumps(message)).fields == message
+    for message in (
+        {"type": "session.rename", "request_id": "n", "session_id": "20261208-120000-ab12", "title": "  "},
+        {"type": "session.rename", "request_id": "n", "session_id": "20261208-120000-ab12", "title": "x" * 65},
+        {"type": "session.rename", "request_id": "n", "session_id": "20261208-120000-ab12", "title": "a\nb"},
+        {"type": "session.rename", "request_id": "n", "session_id": "20261208-120000-ab12", "title": "x", "path": "C:/private"},
+        {"type": "session.trash", "request_id": "t", "session_id": "../../secret"},
+        {"type": "session.reorder", "request_id": "r", "session_id": "20261208-120000-ab12",
+         "before_session_id": "../../outside"},
+        {"type": "session.trash", "request_id": "t", "session_id": "20261208-120000-ab12", "path": "C:/private"},
+        {"type": "session.trash.delete_many", "request_id": "t", "session_ids": ["20261208-120000-ab12"] * 2},
+    ):
+        with pytest.raises(ProtocolError):
+            parse_client_message(json.dumps(message))
+
+    renamed = EventSequencer().envelope("session.renamed", {
+        "session_id": "20261208-120000-ab12", "title": "新标题",
+    }, request_id="n1", session_id="20261208-120001-cd34")
+    assert renamed["payload"] == {"session_id": "20261208-120000-ab12", "title": "新标题"}
+    with pytest.raises(ProtocolError, match="web_message_invalid"):
+        EventSequencer().envelope("session.renamed", {
+            "session_id": "20261208-120000-ab12", "title": " x ",
+        }, request_id="n1", session_id="20261208-120001-cd34")
+
+    sequencer = EventSequencer()
+    listed = sequencer.envelope("session.trash_listed", {
+        "sessions": [{"session_id": "20261208-120000-ab12", "title": "短标题",
+                      "deleted_at": "2026-12-08T12:00:00+00:00", "message_count": 2}],
+        "truncated": False, "total_count": 1,
+    }, request_id="trash-list", session_id="20261208-120001-cd34")
+    assert listed["payload"]["sessions"][0]["title"] == "短标题"
+    assert listed["payload"]["total_count"] == 1
+    with pytest.raises(ProtocolError):
+        sequencer.envelope("session.trash_listed", {"sessions": [], "truncated": False, "total_count": -1},
+                           request_id="trash-list", session_id="20261208-120001-cd34")
+    deleted = sequencer.envelope("session.trash.deleted", {
+        "total_count": 2, "deleted_count": 1, "failed_count": 1,
+        "deleted_session_ids": ["20261208-120000-ab12"],
+        "failed": [{"session_id": "20261208-120001-cd34", "code": "session_archive_failed"}],
+        "truncated": False,
+    }, request_id="delete", session_id="20261208-120002-ef56")
+    assert deleted["payload"]["deleted_count"] == 1
+    with pytest.raises(ProtocolError):
+        sequencer.envelope("session.trash.deleted", {
+            "total_count": 2, "deleted_count": 2, "failed_count": 0,
+            "deleted_session_ids": ["../../bad"], "failed": [], "truncated": False,
+        }, request_id="delete", session_id="20261208-120002-ef56")
 
 
 def test_event_sequence_is_monotonic_and_envelope_is_fixed():

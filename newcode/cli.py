@@ -637,19 +637,23 @@ def run_conversation(
                 command_ui.set_mode(mode.value)
                 continue
             if outcome.kind is CommandOutcomeKind.CLEAR_SESSION:
+                old_session = session
+                old_context = context_manager
+                try:
+                    replacement, replacement_context = _clear_session(
+                        old_session, old_context, session_archive, tool_context,
+                    )
+                except Exception:
+                    command_ui.error("session_archive_failed", "当前会话无法安全切换；原会话保持不变。")
+                    continue
                 _safe_team_detach(team_attachment)
                 registry = registry_without_team_tools(registry)
-                _safe_emit_cli_hook(hook_engine, HookEvent.SESSION_END, session, mode, tool_context)
+                _safe_emit_cli_hook(hook_engine, HookEvent.SESSION_END, old_session, mode, tool_context)
                 session_open = False
-                _remember_subagent_task_ids(session, subagent_task_ids)
+                _remember_subagent_task_ids(old_session, subagent_task_ids)
                 _close_subagent_scope(subagent_manager, subagent_scope, subagent_task_ids)
-                session, context_manager = _clear_session(
-                    session,
-                    context_manager,
-                    session_archive,
-                    tool_context,
-                    cleanup_context=close_context,
-                )
+                close_context(old_context)
+                session, context_manager = replacement, replacement_context
                 own_context(context_manager)
                 application.components.update({"session": session, "registry": registry})
                 application.components["session_generation"] = int(application.components.get("session_generation", 0)) + 1
@@ -904,24 +908,20 @@ def _clear_session(
     context_manager: ContextManager,
     archive: SessionArchive | None,
     tool_context: ToolContext,
-    *,
-    cleanup_context: Callable[[ContextManager], None] | None = None,
 ) -> tuple[ChatSession, ContextManager]:
-    """保存旧会话并清理其 artifact 后创建独立的新受控会话。"""
+    """先完成旧归档 checkpoint 与新归档创建，成功后才可切换当前会话。"""
 
-    _safe_checkpoint(archive, session)
-    (cleanup_context or _safe_context_cleanup)(context_manager)
-    replacement = ChatSession()
     if archive is not None:
-        _safe_create_session(archive, replacement)
-    return (
+        archive.checkpoint(session)
+    replacement = ChatSession()
+    replacement_context = ContextManager(
         replacement,
-        ContextManager(
-            replacement,
-            tool_context.workspace_root,
-            tool_context.sensitive_values,
-        ),
+        tool_context.workspace_root,
+        tool_context.sensitive_values,
     )
+    if archive is not None:
+        archive.create(replacement)
+    return replacement, replacement_context
 
 
 def _generate_summary(provider: ChatProvider, prompt: str) -> str:

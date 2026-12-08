@@ -148,3 +148,50 @@ def test_tool_details_remain_a_separate_bounded_projection_and_do_not_consume_me
     assert all(len(record["detail"]) <= 512 for record in snapshot["tool_records"])
     assert len(json.dumps({"messages": snapshot["messages"]}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_SNAPSHOT_CHAT_BYTES
     assert len(json.dumps(snapshot["tool_records"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_SNAPSHOT_TOOL_BYTES
+
+
+def test_session_list_projects_only_safe_metadata_and_marks_bounded_truncation():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from newcode.web.serialization import MAX_SESSION_LIST_BYTES, safe_session_list
+
+    # 使用符合归档格式的唯一 ID；超长安全元数据触发事件字节上限。
+    base_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = []
+    for index in range(400):
+        updated = base_time - timedelta(seconds=index)
+        rows.append(SimpleNamespace(
+            session_id=f"{updated:%Y%m%d-%H%M%S}-{index % 36:04x}",
+            title="t" * 112 + "secret-marker", updated_at="u" * 64, message_count=index,
+            body="private body", path="C:/private",
+        ))
+    result = safe_session_list(rows, ("secret-marker",))
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    event = {"type": "session.listed", "seq": 1, "request_id": "list-1",
+             "session_id": "20261208-123456-ab12", "payload": result}
+    assert result["truncated"] is True
+    assert 0 < len(result["sessions"]) <= 256
+    assert len(result["sessions"]) < 256
+    assert set(result["sessions"][0]) == {"session_id", "title", "updated_at", "message_count"}
+    assert "secret-marker" not in result["sessions"][0]["title"]
+    assert "private body" not in encoded.decode("utf-8")
+    assert "C:/private" not in encoded.decode("utf-8")
+    assert len(encoded) <= MAX_SESSION_LIST_BYTES
+    assert len(json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_EVENT_BYTES
+
+
+def test_trash_projection_exposes_only_short_title_deleted_time_and_count():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from newcode.web.serialization import MAX_SESSION_LIST_BYTES, safe_trash_list
+
+    result = safe_trash_list((SimpleNamespace(
+        session_id="20261208-120000-ab12", title="安全短标题" * 20,
+        deleted_at=datetime(2026, 12, 8, 12, tzinfo=timezone.utc), message_count=4,
+        body="private body", path="C:/private/archive.jsonl",
+    ),), ("private",))
+    encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    assert set(result["sessions"][0]) == {"session_id", "title", "deleted_at", "message_count"}
+    assert len(result["sessions"][0]["title"]) <= 64
+    assert "private body" not in encoded and "C:/private" not in encoded
+    assert len(encoded.encode("utf-8")) <= MAX_SESSION_LIST_BYTES

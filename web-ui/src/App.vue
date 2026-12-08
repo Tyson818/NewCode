@@ -5,7 +5,9 @@ import ChatTranscript from './components/ChatTranscript.vue'
 import ComposerBox from './components/ComposerBox.vue'
 import ToolPanel from './components/ToolPanel.vue'
 import PermissionPanel from './components/PermissionPanel.vue'
-import { assistantStreamComplete, belongsToActiveRequest, createAssistantStreamBuffer, describeTurnStop, discardPendingAssistant, finishStoppedReply, limitChatHistory, markPendingToolsUnconfirmed, mergeSnapshotChat, parseEnvelope, permissionConnectionClosed, permissionEventMatches, permissionFeedbackPhase, PermissionDecisionGate, projectToolRecords, recordAssistantChunk, restoreToolRecords, sha256Hex, snapshotReplyMatches, submitPermissionDecision, toolEventKey, toolFailureNotice, type AssistantStreamBuffer, type ChatEntry, type Choice, type Envelope, type PermissionBinding, type PermissionPhase, type ScopedToolRecord, type WebToolRecord } from './protocol'
+import SessionSidebar from './components/SessionSidebar.vue'
+import { DelayedRequestBusyNotice, DelayedSessionSwitchNotice, SessionListRefreshNotice } from './sessionSwitchNotice'
+import { assistantStreamComplete, belongsToActiveRequest, canSelectSavedSession, createAssistantStreamBuffer, createSessionRenameMessage, createSessionReorderMessage, createSessionTrashMessage, describeTurnStop, discardPendingAssistant, finishStoppedReply, limitChatHistory, markPendingToolsUnconfirmed, mergeSnapshotChat, newChatSnapshotMatches, normalizeSessionTitle, parseEnvelope, permissionConnectionClosed, permissionEventMatches, permissionFeedbackPhase, PermissionDecisionGate, projectToolRecords, recordAssistantChunk, restoreToolRecords, sessionRestoreSnapshotMatches, sessionRowsForLatestResponse, sessionsWithConfirmedNewChat, sha256Hex, snapshotReplyMatches, submitPermissionDecision, toolEventKey, toolFailureNotice, type AssistantStreamBuffer, type ChatEntry, type Choice, type Envelope, type PermissionBinding, type PermissionPhase, type PendingSessionRestore, type RecycledSessionSummary, type SavedSessionSummary, type ScopedToolRecord, type WebToolRecord } from './protocol'
 
 type ChatItem = ChatEntry
 
@@ -14,6 +16,49 @@ const tokenDraft = ref('')
 const input = ref('')
 const connection = ref<'disconnected' | 'connecting' | 'connected' | 'auth_failed'>('disconnected')
 const sessionId = ref('')
+const historyOpen = ref(true)
+const savedSessions = ref<SavedSessionSummary[]>([])
+const newChatSessionId = ref<string | null>(null)
+const pendingNewChat = ref<{ requestId: string; previousSessionId: string } | null>(null)
+const renameResult = ref<{ sessionId: string; title: string } | null>(null)
+const renameError = ref('')
+const renameBusy = ref(false)
+const visibleSessions = computed(() => {
+  return sessionsWithConfirmedNewChat(savedSessions.value, newChatSessionId.value, new Date().toISOString())
+})
+const ignoredClearOutputRequestIds = new Set<string>()
+const expiredNewChatRequestIds = new Set<string>()
+const sessionListLoading = ref(false)
+const sessionListManualRefreshPending = ref(false)
+const sessionListRefreshPrompt = ref(false)
+const sessionListNotice = new SessionListRefreshNotice((visible) => { sessionListRefreshPrompt.value = visible })
+const sessionListTruncated = ref(false)
+const sessionListError = ref('')
+const latestSessionListRequestId = ref<string | null>(null)
+const recycledSessions = ref<RecycledSessionSummary[]>([])
+const trashListLoading = ref(false)
+const trashListTruncated = ref(false)
+const trashTotalCount = ref(0)
+const trashListError = ref('')
+const trashActionNotice = ref('')
+const latestTrashListRequestId = ref<string | null>(null)
+const pendingSessionMutation = ref<{ requestId: string; type: string; sessionId?: string } | null>(null)
+const pendingSessionRestore = ref<PendingSessionRestore | null>(null)
+// 仅供侧栏提示展示；不参与恢复确认、输入门控或会话切换决策。
+const sidebarSwitchingSession = ref<PendingSessionRestore | null>(null)
+const sessionSwitchRequestId = ref<string | null>(null)
+const switchNotice = new DelayedSessionSwitchNotice((notice) => { sidebarSwitchingSession.value = notice })
+const delayedBusyRequestId = ref<string | null>(null)
+const delayedBusyNotice = new DelayedRequestBusyNotice((requestId) => { delayedBusyRequestId.value = requestId })
+const acceptedRequestId = ref<string | null>(null)
+const statusTextAtRequestStart = ref('')
+const showRequestBusyPrompt = computed(() => !!activeRequestId.value && busy.value &&
+  delayedBusyRequestId.value === activeRequestId.value && !pendingSessionRestore.value && !sessionSwitchRequestId.value && !pendingNewChat.value)
+const requestBusyStatus = computed(() => acceptedRequestId.value === activeRequestId.value
+  ? '运行中' : '请求已发送，等待服务端事件…')
+const conversationStatus = computed(() => showRequestBusyPrompt.value &&
+  statusText.value === statusTextAtRequestStart.value ? requestBusyStatus.value : statusText.value)
+const ignoredRestoreRequestIds = new Set<string>()
 const mode = ref('未知')
 const busy = ref(false)
 const cancelRequested = ref(false)
@@ -46,7 +91,12 @@ const assistantStreams = new Map<string, AssistantStreamBuffer>()
 const lastSequence = ref(0)
 let socket: WebSocket | null = null
 let permissionTimer: number | undefined
+let newChatSnapshotTimer: number | undefined
 let requestCounter = 0
+
+function clearSessionListPrompt() {
+  sessionListNotice.reset()
+}
 
 function appendChat(item: ChatItem) {
   const bounded = limitChatHistory([...chat.value, item])
@@ -54,8 +104,19 @@ function appendChat(item: ChatItem) {
   if (bounded.truncated) historyTruncated.value = true
 }
 
+function ignoreRestoreRequest(requestId: string) {
+  if (!requestId) return
+  ignoredRestoreRequestIds.add(requestId)
+  while (ignoredRestoreRequestIds.size > 64) {
+    const oldest = ignoredRestoreRequestIds.values().next().value
+    if (typeof oldest !== 'string') break
+    ignoredRestoreRequestIds.delete(oldest)
+  }
+}
+
 const canSubmit = computed(() => connection.value === 'connected' && !busy.value && input.value.trim().length > 0)
-const canStop = computed(() => connection.value === 'connected' && busy.value && !cancelRequested.value && !!activeRequestId.value)
+const canStop = computed(() => connection.value === 'connected' && busy.value && !cancelRequested.value &&
+  !!activeRequestId.value && !pendingSessionRestore.value && !sessionSwitchRequestId.value && !pendingNewChat.value)
 const canConnect = computed(() => connection.value === 'disconnected' && tokenDraft.value.trim().length >= 16)
 
 function connect() {
@@ -83,7 +144,7 @@ function connect() {
     lastSequence.value = event.seq
     const receivedAt = Date.now()
     eventChain = eventChain.then(() => {
-      if (socket === connectionSocket && (event.type === 'permission.accepted' ||
+      if (socket === connectionSocket && (event.type === 'permission.accepted' || event.type === 'server.error' || isSessionResponse(event.type) ||
           belongsToActiveRequest(event.type, event.request_id, activeRequestId.value))) return handleEvent(event, receivedAt)
     }).catch(() => {
       if (socket !== connectionSocket) return
@@ -114,6 +175,27 @@ function connect() {
       if (permissionAttempt.value?.phase === 'sending') permissionAttempt.value.phase = 'failed'
     }
     clearPermission()
+    if (pendingSessionRestore.value) {
+      ignoreRestoreRequest(pendingSessionRestore.value.requestId)
+      pendingSessionRestore.value = null
+      statusText.value = '连接中断，会话未切换；请重新连接后重试。'
+    }
+    switchNotice.reset()
+    sessionSwitchRequestId.value = null
+    delayedBusyNotice.reset()
+    acceptedRequestId.value = null
+    clearSessionListPrompt()
+    sessionListLoading.value = false
+    sessionListManualRefreshPending.value = false
+    trashListLoading.value = false
+    pendingSessionMutation.value = null
+    if (pendingNewChat.value) {
+      if (newChatSnapshotTimer !== undefined) window.clearTimeout(newChatSnapshotTimer)
+      newChatSnapshotTimer = undefined
+      pendingNewChat.value = null
+      activeRequestId.value = null
+      busy.value = false
+    }
     permissionAttempts.value.clear()
     seenConfirmations.clear()
     permissionAttempt.value = null
@@ -128,13 +210,63 @@ function disconnect() {
 function sendTurn() {
   const text = input.value.trim()
   if (!canSubmit.value || !text) return
+  input.value = ''
+  submitTurnText(text, true)
+}
+
+function startNewChat() {
+  if (connection.value !== 'connected' || busy.value || pendingPermission.value || pendingSessionRestore.value ||
+      pendingSessionMutation.value || pendingNewChat.value) {
+    statusText.value = pendingPermission.value ? '等待权限确认时不能新建会话。'
+      : busy.value ? '当前请求或工具仍在执行，完成后才能新建会话。' : '当前无法新建会话。'
+    return
+  }
+  const requestId = `web-clear-${Date.now().toString(36)}-${(++requestCounter).toString(36)}`
+  pendingNewChat.value = { requestId, previousSessionId: sessionId.value }
+  permissionAttempts.value.clear()
+  seenConfirmations.clear()
+  permissionAttempt.value = null
+  permissionPhase.value = 'idle'
+  permissionNotice.value = ''
+  activeRequestId.value = requestId
+  acceptedRequestId.value = null
+  statusTextAtRequestStart.value = statusText.value
+  busy.value = true
+  cancelRequested.value = false
+  turnHadToolError.value = false
+  turnFinalSeen.value = false
+  turnStopStatus.value = null
+  lastServerError.value = null
+  delayedBusyNotice.reset()
+  switchNotice.reset()
+  if (!send({ type: 'turn.submit', request_id: requestId, text: '/clear' })) {
+    pendingNewChat.value = null
+    activeRequestId.value = null
+    busy.value = false
+    statusText.value = '新聊天请求未发送；当前会话保持不变。请检查连接后重试。'
+  } else {
+    ignoredClearOutputRequestIds.add(requestId)
+  }
+}
+
+function submitTurnText(text: string, showUser: boolean, restoreTarget?: string): boolean {
   permissionAttempts.value.clear()
   seenConfirmations.clear()
   permissionAttempt.value = null
   permissionPhase.value = 'idle'
   permissionNotice.value = ''
   const requestId = `web-${Date.now().toString(36)}-${(++requestCounter).toString(36)}`
+  if (restoreTarget) {
+    pendingSessionRestore.value = { requestId, targetSessionId: restoreTarget }
+    sessionSwitchRequestId.value = requestId
+    switchNotice.start({ requestId, targetSessionId: restoreTarget })
+    delayedBusyNotice.reset()
+  } else {
+    delayedBusyNotice.start(requestId)
+  }
   activeRequestId.value = requestId
+  acceptedRequestId.value = null
+  statusTextAtRequestStart.value = statusText.value
   busy.value = true
   cancelRequested.value = false
   turnHadToolError.value = false
@@ -144,18 +276,138 @@ function sendTurn() {
   awaitingFinalRecovery.value = null
   snapshotRecoveryRequestId.value = null
   assistantStreams.clear()
-  appendChat({
+  if (showUser) appendChat({
     id: `${requestId}-user`, role: 'user', content: text,
     keepOnSnapshot: text.startsWith('/'), sessionId: sessionId.value, requestId,
   })
-  input.value = ''
   if (!send({ type: 'turn.submit', request_id: requestId, text })) {
     busy.value = false
     activeRequestId.value = null
+    pendingSessionRestore.value = null
+    if (restoreTarget) {
+      switchNotice.finish(requestId)
+      sessionSwitchRequestId.value = null
+    }
+    if (restoreTarget) ignoreRestoreRequest(requestId)
+    delayedBusyNotice.finish(requestId)
+    acceptedRequestId.value = null
     statusText.value = '请求未能发送；请确认连接状态后手动重试。'
+    return false
   } else {
-    statusText.value = '请求已发送，等待服务端事件…'
+    return true
   }
+}
+
+function refreshSessionList(manual = false, suppressPrompt = false) {
+  if (connection.value !== 'connected') return
+  clearSessionListPrompt()
+  const requestId = `web-list-${Date.now().toString(36)}-${(++requestCounter).toString(36)}`
+  latestSessionListRequestId.value = requestId
+  sessionListLoading.value = true
+  sessionListManualRefreshPending.value = manual
+  sessionListNotice.start(requestId, { manual, suppress: suppressPrompt })
+  if (!send({ type: 'session.list', request_id: requestId })) {
+    sessionListNotice.finish(requestId)
+    sessionListLoading.value = false
+    sessionListManualRefreshPending.value = false
+    sessionListError.value = '列表请求未发送；请检查连接后重试。'
+  }
+}
+
+function refreshTrashList() {
+  if (connection.value !== 'connected') return
+  const requestId = `web-trash-list-${Date.now().toString(36)}-${(++requestCounter).toString(36)}`
+  latestTrashListRequestId.value = requestId
+  trashListLoading.value = true
+  if (!send({ type: 'session.trash.list', request_id: requestId })) {
+    trashListLoading.value = false
+    trashListError.value = '回收站请求未发送；请检查连接后重试。'
+  }
+}
+
+function beginSessionMutation(type: string, fields: Record<string, unknown>) {
+  if (connection.value !== 'connected' || busy.value || pendingPermission.value || pendingSessionRestore.value || pendingSessionMutation.value) {
+    statusText.value = pendingPermission.value
+      ? '等待权限确认时不能更改会话。'
+      : busy.value ? '当前请求或工具仍在执行，完成后才能更改会话。' : '当前无法更改会话。'
+    return
+  }
+  const requestId = `web-session-${Date.now().toString(36)}-${(++requestCounter).toString(36)}`
+  trashActionNotice.value = ''
+  sessionListError.value = ''
+  trashListError.value = ''
+  pendingSessionMutation.value = { requestId, type,
+    sessionId: typeof fields.session_id === 'string' ? fields.session_id : undefined }
+  const message = type === 'session.rename'
+    ? createSessionRenameMessage(requestId, String(fields.session_id ?? ''), String(fields.title ?? ''))
+    : type === 'session.reorder'
+    ? createSessionReorderMessage(requestId, String(fields.session_id ?? ''),
+      typeof fields.before_session_id === 'string' ? fields.before_session_id : null)
+    : type === 'session.trash'
+      ? createSessionTrashMessage(requestId, String(fields.session_id ?? ''))
+      : { type, request_id: requestId, ...fields }
+  if (!send(message)) {
+    pendingSessionMutation.value = null
+    if (type === 'session.rename') {
+      renameBusy.value = false
+      renameError.value = '重命名请求未发送；当前标题未改变。'
+    }
+    statusText.value = '会话操作未发送；请检查连接后重试。'
+  }
+}
+
+function reorderSession(sessionId: string, beforeSessionId: string | null) {
+  if (sessionId === beforeSessionId) return
+  beginSessionMutation('session.reorder', { session_id: sessionId, before_session_id: beforeSessionId })
+}
+
+function renameSession(sessionId: string, rawTitle: string) {
+  const title = normalizeSessionTitle(rawTitle)
+  if (!title) {
+    renameError.value = '标题不能为空，且最多 64 个字符。'
+    return
+  }
+  renameError.value = ''
+  renameBusy.value = true
+  beginSessionMutation('session.rename', { session_id: sessionId, title })
+  if (!pendingSessionMutation.value) renameBusy.value = false
+}
+
+function trashSession(sessionId: string) {
+  beginSessionMutation('session.trash', { session_id: sessionId })
+}
+
+function restoreRecycledSession(sessionId: string) {
+  beginSessionMutation('session.trash.restore', { session_id: sessionId })
+}
+
+function deleteRecycledSession(sessionId: string) {
+  beginSessionMutation('session.trash.delete', { session_id: sessionId })
+}
+
+function deleteRecycledSessions(sessionIds: string[]) {
+  beginSessionMutation('session.trash.delete_many', { session_ids: sessionIds })
+}
+
+function emptyRecycleBin() {
+  beginSessionMutation('session.trash.empty', {})
+}
+
+function isSessionResponse(type: string) {
+  return ['session.listed', 'session.trash_listed', 'session.reordered', 'session.renamed', 'session.trashed',
+    'session.trash.restored', 'session.trash.deleted'].includes(type)
+}
+
+function selectSavedSession(targetSessionId: string) {
+  if (!canSelectSavedSession(connection.value === 'connected', busy.value,
+    !!pendingPermission.value, !!pendingSessionRestore.value)) {
+    statusText.value = pendingPermission.value
+      ? '等待权限确认时不能切换会话。'
+      : busy.value ? '当前请求或工具仍在执行，完成后才能切换会话。' : '当前无法切换会话。'
+    return
+  }
+  if (targetSessionId === sessionId.value) return
+  submitTurnText(`/resume ${targetSessionId}`, false, targetSessionId)
 }
 
 function stopTurn() {
@@ -215,10 +467,101 @@ async function handleEvent(event: Envelope, receivedAt: number) {
       statusText.value = lastServerError.value === 'event_queue_full'
         ? '上次请求输出队列过载；会话快照是当前可恢复记录，未自动重发请求。'
         : busy.value ? '服务端有在途请求；本页面不会恢复或重发该请求。' : '已连接到本机 NewCode。'
+      refreshSessionList()
+      break
+    case 'session.listed':
+      {
+        const rows = sessionRowsForLatestResponse(savedSessions.value, event, latestSessionListRequestId.value)
+        if (rows === null) break
+        const nextRows = rows as SavedSessionSummary[]
+        if (newChatSessionId.value && nextRows.some(row => row.session_id === newChatSessionId.value && row.message_count > 0)) {
+          newChatSessionId.value = null
+        }
+        savedSessions.value = nextRows
+        sessionListTruncated.value = payload.truncated === true
+        sessionListLoading.value = false
+        sessionListNotice.finish(event.request_id ?? '')
+        sessionListManualRefreshPending.value = false
+        sessionListError.value = ''
+      }
+      break
+    case 'session.trash_listed':
+      if (event.request_id !== latestTrashListRequestId.value) break
+      recycledSessions.value = payload.sessions as RecycledSessionSummary[]
+      trashListTruncated.value = payload.truncated === true
+      trashTotalCount.value = Number(payload.total_count)
+      trashListLoading.value = false
+      trashListError.value = ''
+      break
+    case 'session.reordered':
+    case 'session.trashed':
+    case 'session.trash.restored':
+      if (!pendingSessionMutation.value || event.request_id !== pendingSessionMutation.value.requestId) break
+      pendingSessionMutation.value = null
+      statusText.value = event.type === 'session.reordered' ? '历史顺序已保存。'
+        : event.type === 'session.trashed' ? '会话已移入回收站。' : '会话已恢复到历史列表。'
+      trashActionNotice.value = statusText.value
+      refreshSessionList()
+      refreshTrashList()
+      break
+    case 'session.renamed':
+      if (!pendingSessionMutation.value || pendingSessionMutation.value.type !== 'session.rename' ||
+          event.request_id !== pendingSessionMutation.value.requestId ||
+          payload.session_id !== pendingSessionMutation.value.sessionId) break
+      pendingSessionMutation.value = null
+      renameBusy.value = false
+      renameError.value = ''
+      savedSessions.value = savedSessions.value.map(row => row.session_id === payload.session_id
+        ? { ...row, title: String(payload.title) } : row)
+      trashActionNotice.value = '会话标题已保存。'
+      renameResult.value = { sessionId: String(payload.session_id), title: String(payload.title) }
+      break
+    case 'session.trash.deleted':
+      if (!pendingSessionMutation.value || event.request_id !== pendingSessionMutation.value.requestId) break
+      pendingSessionMutation.value = null
+      if (Number(payload.failed_count) > 0) {
+        const failed = payload.failed as Array<{ session_id: string; code: string }>
+        const titles = new Map(recycledSessions.value.map(item => [item.session_id, item.title]))
+        const details = failed.map(item => `${titles.get(item.session_id) ?? item.session_id}（${item.code}）`).join('、')
+        statusText.value = `永久删除完成：成功 ${Number(payload.deleted_count)} 条，失败 ${Number(payload.failed_count)} 条；失败项仍保留在回收站。`
+        trashActionNotice.value = `${statusText.value}${details ? ` 失败项：${details}` : ''}`
+      } else {
+        statusText.value = `已从本地归档永久删除 ${Number(payload.deleted_count)} 条会话。`
+        trashActionNotice.value = statusText.value
+      }
+      refreshSessionList()
+      refreshTrashList()
       break
     case 'session.snapshot':
       {
         const nextSessionId = String(payload.session_id ?? '')
+        if (event.request_id && ignoredRestoreRequestIds.has(event.request_id)) break
+        if (event.request_id && expiredNewChatRequestIds.has(event.request_id)) break
+        const creating = pendingNewChat.value
+        if (creating && !newChatSnapshotMatches(creating, event)) {
+          if (event.request_id === creating.requestId) {
+            pendingNewChat.value = null
+            activeRequestId.value = null
+            busy.value = false
+            statusText.value = '新聊天未能确认；当前会话保持不变。'
+          }
+          break
+        }
+        const restore = pendingSessionRestore.value
+        if (restore && !sessionRestoreSnapshotMatches(restore, event)) {
+          if (event.request_id === restore.requestId) {
+            ignoreRestoreRequest(restore.requestId)
+            pendingSessionRestore.value = null
+            switchNotice.finish(restore.requestId)
+            if (sessionSwitchRequestId.value === restore.requestId) sessionSwitchRequestId.value = null
+            statusText.value = '恢复响应的会话身份不匹配；当前会话保持不变。'
+          }
+          break
+        }
+        if (restore) {
+          pendingSessionRestore.value = null
+          switchNotice.finish(restore.requestId)
+        }
         if (sessionId.value && nextSessionId !== sessionId.value) {
           liveTools.value = []
           snapshotTools.value = []
@@ -240,6 +583,19 @@ async function handleEvent(event: Envelope, receivedAt: number) {
         chat.value = bounded.entries
         historyTruncated.value = historyTruncated.value || payload.history_truncated === true || bounded.truncated
         snapshotTools.value = restoreToolRecords(payload.tool_records)
+        if (creating) {
+          if (newChatSnapshotTimer !== undefined) window.clearTimeout(newChatSnapshotTimer)
+          newChatSnapshotTimer = undefined
+          pendingNewChat.value = null
+          newChatSessionId.value = nextSessionId
+          savedSessions.value = sessionsWithConfirmedNewChat(savedSessions.value, nextSessionId, new Date().toISOString())
+          activeRequestId.value = null
+          busy.value = false
+          delayedBusyNotice.finish(creating.requestId)
+          statusText.value = '已开始新聊天。'
+          void nextTick(() => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus())
+          refreshSessionList(false, true)
+        }
         let invalidSnapshotMessage = false
         for (const entry of bounded.entries) {
           if (entry.role !== 'assistant' || entry.stoppedPartial) continue
@@ -289,6 +645,10 @@ async function handleEvent(event: Envelope, receivedAt: number) {
     case 'session.state':
       if (typeof payload.mode === 'string') mode.value = payload.mode.toUpperCase()
       if (typeof payload.busy === 'boolean') busy.value = payload.busy
+      const completedSessionRestore = payload.busy === false && sessionSwitchRequestId.value === event.request_id
+      if (payload.busy === false && sessionSwitchRequestId.value === event.request_id) {
+        sessionSwitchRequestId.value = null
+      }
       if (payload.cancel_requested === true) {
         cancelRequested.value = true
         statusText.value = '服务端已收到停止请求，正在等待当前模型或工具返回。'
@@ -329,6 +689,26 @@ async function handleEvent(event: Envelope, receivedAt: number) {
         }
         activeRequestId.value = null
         cancelRequested.value = false
+        delayedBusyNotice.finish(event.request_id ?? '')
+        acceptedRequestId.value = null
+        const creatingNewChat = pendingNewChat.value?.requestId === event.request_id
+        if (creatingNewChat) {
+          const clearRequestId = pendingNewChat.value?.requestId
+          if (newChatSnapshotTimer !== undefined) window.clearTimeout(newChatSnapshotTimer)
+          newChatSnapshotTimer = window.setTimeout(() => {
+            if (!clearRequestId || pendingNewChat.value?.requestId !== clearRequestId) return
+            pendingNewChat.value = null
+            expiredNewChatRequestIds.add(clearRequestId)
+            if (expiredNewChatRequestIds.size > 64) expiredNewChatRequestIds.delete(expiredNewChatRequestIds.values().next().value ?? '')
+            statusText.value = '新聊天结果未获会话快照确认；保留当前对话，请检查服务状态后重试。'
+          }, 1_500)
+        }
+        if (!creatingNewChat) refreshSessionList(false, completedSessionRestore)
+      }
+      break
+    case 'turn.accepted':
+      if (event.request_id === activeRequestId.value && !pendingSessionRestore.value) {
+        acceptedRequestId.value = event.request_id ?? null
       }
       break
     case 'message.user':
@@ -371,6 +751,7 @@ async function handleEvent(event: Envelope, receivedAt: number) {
       const expectedSha256 = typeof payload.content_sha256 === 'string' ? payload.content_sha256 : undefined
       turnFinalSeen.value = true
       turnStopStatus.value = null
+      delayedBusyNotice.finish(requestId)
       let current = chat.value.find((entry) => entry.role === 'assistant' && entry.sessionId === (event.session_id ?? sessionId.value) &&
         ((messageId && entry.messageId === messageId) || (requestId && entry.requestId === requestId && (!streamId || entry.streamId === streamId))))
       if (!current) {
@@ -510,6 +891,7 @@ async function handleEvent(event: Envelope, receivedAt: number) {
       break
     case 'command.output':
       {
+        if (event.request_id && ignoredClearOutputRequestIds.has(event.request_id)) break
         const commandSessionId = event.session_id ?? sessionId.value
         const isResumeNotice = Boolean(
           sessionId.value && commandSessionId && commandSessionId !== sessionId.value &&
@@ -525,6 +907,39 @@ async function handleEvent(event: Envelope, receivedAt: number) {
     case 'command.error':
     case 'turn.rejected':
     case 'server.error':
+      if (event.type === 'server.error' && event.request_id === latestSessionListRequestId.value) {
+        sessionListNotice.finish(event.request_id ?? '')
+        sessionListLoading.value = false
+        sessionListManualRefreshPending.value = false
+        sessionListError.value = `会话列表读取失败：${String(payload.code)}`
+        break
+      }
+      if (event.type === 'server.error' && event.request_id === latestTrashListRequestId.value) {
+        trashListLoading.value = false
+        trashListError.value = `回收站读取失败：${String(payload.code)}`
+        break
+      }
+      if (event.type === 'server.error' && pendingSessionMutation.value &&
+          event.request_id === pendingSessionMutation.value.requestId) {
+        const operationType = pendingSessionMutation.value.type
+        pendingSessionMutation.value = null
+        if (operationType === 'session.rename') {
+          renameBusy.value = false
+          renameError.value = `重命名失败：${String(payload.code)}。`
+        }
+        const message = `会话操作失败：${String(payload.code)}。未确认成功的操作不会从列表中隐藏。`
+        if (operationType.includes('trash')) trashListError.value = message
+        else sessionListError.value = message
+        statusText.value = message
+        trashActionNotice.value = message
+        // 协议/参数拒绝发生在操作执行前，无需刷新即可保留错误；其他失败可能发生在
+        // 文件或索引操作中，重新读取服务端事实，但刷新期间不清除上面的错误提示。
+        if (payload.code !== 'web_message_invalid' && payload.code !== 'request_id_invalid') {
+          refreshSessionList()
+          refreshTrashList()
+        }
+        break
+      }
       if (payload.code === 'turn_cancel_requested') {
         if (event.request_id === activeRequestId.value) {
           cancelRequested.value = false
@@ -533,6 +948,7 @@ async function handleEvent(event: Envelope, receivedAt: number) {
         break
       }
       let permissionFeedback = false
+      const failedNewChat = pendingNewChat.value?.requestId === event.request_id
       if (event.type === 'server.error') {
         const attempt = permissionAttempts.value.get(String(payload.confirmation_id))
         if (attempt && permissionEventMatches(attempt.binding, event, payload)) {
@@ -558,18 +974,52 @@ async function handleEvent(event: Envelope, receivedAt: number) {
         content: `${String(payload.code)}${payload.message ? `：${String(payload.message)}` : ''}`,
         keepOnSnapshot: event.type === 'command.error', sessionId: event.session_id ?? sessionId.value,
       })
+      const failedRestore = pendingSessionRestore.value
+      if (failedRestore && failedRestore.requestId === event.request_id) {
+        ignoreRestoreRequest(failedRestore.requestId)
+        pendingSessionRestore.value = null
+        switchNotice.finish(failedRestore.requestId)
+        if (sessionSwitchRequestId.value === failedRestore.requestId) sessionSwitchRequestId.value = null
+        statusText.value = `恢复失败，会话未切换：${String(payload.code)}`
+      }
+      if (pendingNewChat.value?.requestId === event.request_id) {
+        if (newChatSnapshotTimer !== undefined) window.clearTimeout(newChatSnapshotTimer)
+        newChatSnapshotTimer = undefined
+        pendingNewChat.value = null
+        activeRequestId.value = null
+        busy.value = false
+        delayedBusyNotice.finish(event.request_id ?? '')
+        statusText.value = `新聊天失败，当前会话保持不变：${String(payload.code)}`
+      }
       if (event.type === 'turn.rejected') {
+        delayedBusyNotice.finish(event.request_id ?? '')
+        acceptedRequestId.value = null
         busy.value = false
         activeRequestId.value = null
+        if (pendingNewChat.value?.requestId === event.request_id) {
+          if (newChatSnapshotTimer !== undefined) window.clearTimeout(newChatSnapshotTimer)
+          newChatSnapshotTimer = undefined
+          pendingNewChat.value = null
+          statusText.value = `新聊天失败，当前会话保持不变：${String(payload.code)}`
+        }
+        const rejectedRestore = pendingSessionRestore.value
+        if (rejectedRestore && rejectedRestore.requestId === event.request_id) {
+          ignoreRestoreRequest(rejectedRestore.requestId)
+          pendingSessionRestore.value = null
+          switchNotice.finish(rejectedRestore.requestId)
+          if (sessionSwitchRequestId.value === rejectedRestore.requestId) sessionSwitchRequestId.value = null
+        }
       }
       if (String(payload.code) === 'event_queue_full') lastServerError.value = 'event_queue_full'
-      if (!permissionFeedback) {
+      if (!permissionFeedback && !failedNewChat) {
         statusText.value = String(payload.code) === 'event_queue_full'
           ? '输出队列过载；本轮输出可能不完整。可重新连接查看已保存的会话，页面不会重发请求。'
           : '服务端拒绝或报告了安全错误。'
       }
       break
     case 'turn.stopped':
+      delayedBusyNotice.finish(event.request_id ?? '')
+      acceptedRequestId.value = null
       if (pendingPermission.value?.request_id === event.request_id) {
         clearPermission()
         permissionPhase.value = 'failed'
@@ -634,15 +1084,21 @@ async function openOrClosePermission() {
 
 onBeforeUnmount(() => {
   if (permissionTimer !== undefined) window.clearTimeout(permissionTimer)
+  if (newChatSnapshotTimer !== undefined) window.clearTimeout(newChatSnapshotTimer)
+  clearSessionListPrompt()
+  switchNotice.reset()
+  delayedBusyNotice.reset()
   socket?.close()
 })
 </script>
 
 <template>
   <main class="page-shell">
-    <WorkbenchHeader :connection="connection" :mode="mode" :session-id="sessionId" :busy="busy"
+      <WorkbenchHeader :connection="connection" :mode="mode" :session-id="sessionId"
+        :busy="showRequestBusyPrompt"
       :cancel-requested="cancelRequested" :tools-open="toolsOpen" :has-permission="!!pendingPermission"
-      :permission-open="permissionOpen" @toggle-tools="toolsOpen = !toolsOpen"
+      :permission-open="permissionOpen" :history-open="historyOpen" @toggle-history="historyOpen = !historyOpen"
+      @toggle-tools="toolsOpen = !toolsOpen"
       @toggle-permission="openOrClosePermission" />
 
     <section v-if="connection !== 'connected'" class="connect-card">
@@ -653,12 +1109,29 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <div class="workspace-grid" :class="{ 'has-tools': toolsOpen, 'has-permission': !!pendingPermission }">
+    <div class="workspace-grid" :class="{ 'has-tools': toolsOpen, 'has-permission': !!pendingPermission, 'has-history': historyOpen }">
+      <SessionSidebar :open="historyOpen" :connected="connection === 'connected'" :busy="busy"
+        :session-restore-pending="!!pendingSessionRestore || !!sessionSwitchRequestId"
+        :permission-pending="!!pendingPermission" :show-busy-notice="showRequestBusyPrompt" :loading="sessionListLoading"
+        :refresh-prompt="sessionListRefreshPrompt" :manual-refresh-pending="sessionListManualRefreshPending"
+        :truncated="sessionListTruncated"
+        :error="sessionListError" :restoring-session-id="sidebarSwitchingSession?.targetSessionId ?? null"
+        :switching-session-id="sidebarSwitchingSession?.targetSessionId ?? null"
+        :current-session-id="sessionId" :sessions="visibleSessions" :trash="recycledSessions"
+        :trash-loading="trashListLoading" :trash-truncated="trashListTruncated" :trash-total-count="trashTotalCount" :trash-error="trashListError"
+        :mutation-notice="trashActionNotice" :mutation-busy="!!pendingSessionMutation"
+        :new-chat-disabled="connection !== 'connected' || busy || !!pendingPermission || !!pendingSessionRestore || !!pendingSessionMutation"
+        :new-chat-pending="!!pendingNewChat" :rename-result="renameResult" :rename-error="renameError" :rename-busy="renameBusy"
+        @toggle="historyOpen = false" @new-chat="startNewChat" @rename-start="renameError = ''" @rename="renameSession"
+        @refresh="refreshSessionList(true)" @select="selectSavedSession" @reorder="reorderSession"
+        @trash="trashSession" @open-trash="refreshTrashList" @restore="restoreRecycledSession"
+        @delete-one="deleteRecycledSession" @delete-many="deleteRecycledSessions" @empty-trash="emptyRecycleBin" />
       <section class="conversation panel">
-        <div class="panel-heading"><div><h2>对话</h2><p>{{ statusText }}</p></div><el-button v-if="connection === 'connected'" plain @click="disconnect">断开</el-button></div>
+        <div class="panel-heading"><div><h2>对话</h2><p>{{ conversationStatus }}</p></div><el-button v-if="connection === 'connected'" plain @click="disconnect">断开</el-button></div>
         <ChatTranscript :chat="chat" :history-truncated="historyTruncated" :session-id="sessionId" />
-        <ComposerBox v-model="input" :connected="connection === 'connected'" :busy="busy"
-          :stopping="cancelRequested" :can-stop="canStop" :can-submit="canSubmit" @submit="sendTurn" @stop="stopTurn" />
+        <ComposerBox v-model="input" :connected="connection === 'connected'" :busy="busy" :show-busy-label="showRequestBusyPrompt"
+          :stopping="cancelRequested" :can-stop="canStop" :can-submit="canSubmit"
+          :session-switching="!!pendingSessionRestore || !!sessionSwitchRequestId || !!pendingNewChat" @submit="sendTurn" @stop="stopTurn" />
       </section>
 
       <aside v-if="toolsOpen || pendingPermission" class="side-column" aria-label="工具与权限">

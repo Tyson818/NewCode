@@ -21,7 +21,9 @@ from newcode.context.redaction import redact_text
 from newcode.permissions.types import ConfirmationResult, PermissionDecision, PermissionRequest
 from newcode.permissions.session import session_allow_scope_description
 from newcode.web.protocol import EventSequencer
-from newcode.web.serialization import safe_agent_event, safe_session_snapshot, safe_text, safe_text_chunks
+from newcode.web.serialization import (
+    safe_agent_event, safe_session_list, safe_session_snapshot, safe_text, safe_text_chunks, safe_trash_list,
+)
 
 
 MAX_EVENTS = 256
@@ -182,6 +184,7 @@ class WebConversationRuntime:
         self._suppressed_inflight_request: str | None = None
         self._active_cancel: threading.Event | None = None
         self._busy = False
+        self._session_operation = False
         self._shutdown = False
         self._worker_stopped = threading.Event()
         self._worker_ready = threading.Event()
@@ -200,6 +203,19 @@ class WebConversationRuntime:
     def is_busy(self) -> bool:
         with self._lock:
             return self._busy
+
+    def begin_session_operation(self) -> bool:
+        """保留会话操作窗口，防止与新一轮执行竞争。"""
+
+        with self._lock:
+            if self._shutdown or self._busy or self._session_operation:
+                return False
+            self._session_operation = True
+            return True
+
+    def end_session_operation(self) -> None:
+        with self._lock:
+            self._session_operation = False
 
     @property
     def active_request_id(self) -> str | None:
@@ -240,7 +256,8 @@ class WebConversationRuntime:
 
     def submit(self, request_id: str, text: str, *, permission_manager: Any | None = None) -> bool:
         with self._lock:
-            if self._shutdown or self._busy or self._worker_stopped.is_set() or self._thread is None or not self._thread.is_alive():
+            if (self._shutdown or self._busy or self._session_operation or self._worker_stopped.is_set()
+                    or self._thread is None or not self._thread.is_alive()):
                 return False
             cancel_event = threading.Event()
             self._busy = True
@@ -279,14 +296,36 @@ class WebConversationRuntime:
             choice=choice,
         )
 
-    def publish_snapshot(self) -> None:
+    def publish_session_list(self, request_id: str) -> None:
+        archive = self.application.components.get("session_archive")
+        try:
+            summaries = archive.list_recoverable() if archive is not None else ()
+        except Exception:
+            self._publish("server.error", {"code": "session_archive_failed"},
+                          request_id=request_id, session_id=self.session_id)
+            return
+        payload = safe_session_list(summaries, self.sensitive_values)
+        self._publish("session.listed", payload, request_id=request_id, session_id=self.session_id)
+
+    def publish_trash_list(self, request_id: str) -> None:
+        archive = self.application.components.get("session_archive")
+        try:
+            summaries = archive.list_trash() if archive is not None else ()
+        except Exception:
+            self._publish("server.error", {"code": "session_archive_failed"},
+                          request_id=request_id, session_id=self.session_id)
+            return
+        payload = safe_trash_list(summaries, self.sensitive_values)
+        self._publish("session.trash_listed", payload, request_id=request_id, session_id=self.session_id)
+
+    def publish_snapshot(self, *, request_id: str | None = None) -> None:
         session = self.application.components.get("session")
         if session is None:
             return
         mode = getattr(self.application.components.get("mode"), "value", "do")
         self._publish("session.snapshot", safe_session_snapshot(
             session, mode=mode, busy=self.is_busy, sensitive_values=self.sensitive_values,
-        ), session_id=self.session_id)
+        ), request_id=request_id, session_id=self.session_id)
 
     @property
     def session_id(self) -> str:
@@ -422,7 +461,7 @@ class WebConversationRuntime:
         if output_sha256 is not None:
             payload["output_sha256"] = output_sha256
         self._publish("session.state", payload, request_id=request_id, session_id=self.session_id)
-        self.publish_snapshot()
+        self.publish_snapshot(request_id=request_id)
 
     def _agent_event(self, event: object) -> None:
         if isinstance(event, AgentIterationStarted):

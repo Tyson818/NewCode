@@ -8,10 +8,99 @@ export interface Envelope {
   payload: Record<string, unknown>
 }
 
+export interface SavedSessionSummary {
+  session_id: string
+  title: string
+  updated_at: string
+  message_count: number
+}
+
+/** 仅在服务端确认新 session ID 后置顶，并保持其他会话的相对顺序。 */
+export function sessionsWithConfirmedNewChat(
+  rows: SavedSessionSummary[], sessionId: string | null, updatedAt: string,
+): SavedSessionSummary[] {
+  if (!sessionId) return rows
+  const existing = rows.find(row => row.session_id === sessionId)
+  const created = existing
+    ? { ...existing, title: '新聊天' }
+    : { session_id: sessionId, title: '新聊天', updated_at: updatedAt, message_count: 0 }
+  return [created, ...rows.filter(row => row.session_id !== sessionId)]
+}
+
+/** 只应用当前最新请求的列表快照，并保持服务端按 session ID 给出的顺序。 */
+export function sessionRowsForLatestResponse(
+  current: SavedSessionSummary[], event: Envelope, latestRequestId: string | null,
+): SavedSessionSummary[] | null {
+  if (event.type !== 'session.listed' || !latestRequestId || event.request_id !== latestRequestId) return null
+  const rows = event.payload.sessions
+  return Array.isArray(rows) ? rows as SavedSessionSummary[] : current
+}
+
+export interface RecycledSessionSummary {
+  session_id: string
+  title: string
+  deleted_at: string
+  message_count: number
+}
+
+/** 生成与服务端固定契约一致的会话重排请求；客户端不发送路径或排序数组。 */
+export function createSessionReorderMessage(requestId: string, sessionId: string, beforeSessionId: string | null) {
+  return { type: 'session.reorder', request_id: requestId, session_id: sessionId, before_session_id: beforeSessionId }
+}
+
+/** 普通删除只传归档 ID，服务端自行解析工作区内受管理的归档路径。 */
+export function createSessionTrashMessage(requestId: string, sessionId: string) {
+  return { type: 'session.trash', request_id: requestId, session_id: sessionId }
+}
+
+/** 重命名只传会话 ID 与用户标题，不传归档路径。 */
+export function createSessionRenameMessage(requestId: string, sessionId: string, title: string) {
+  return { type: 'session.rename', request_id: requestId, session_id: sessionId, title }
+}
+
+export function normalizeSessionTitle(value: string): string | null {
+  const title = value.trim()
+  return title.length > 0 && title.length <= 64 && !/[\u0000-\u001f\u007f]/.test(title) ? title : null
+}
+
+/** 新聊天只在同一 /clear 请求的权威空会话快照到达后确认。 */
+export function newChatSnapshotMatches(pending: { requestId: string; previousSessionId: string }, event: Envelope): boolean {
+  return event.type === 'session.snapshot' && event.request_id === pending.requestId &&
+    typeof event.session_id === 'string' && event.session_id.length > 0 &&
+    event.session_id !== pending.previousSessionId && event.payload.session_id === event.session_id &&
+    event.payload.busy === false && Array.isArray(event.payload.messages) && event.payload.messages.length === 0
+}
+
+export interface PendingSessionRestore {
+  requestId: string
+  targetSessionId: string
+}
+
+/** 侧栏切换期间只接受与 /resume 请求及目标会话双重匹配的快照。 */
+export function sessionRestoreSnapshotMatches(pending: PendingSessionRestore, event: Envelope): boolean {
+  return event.type === 'session.snapshot' && event.request_id === pending.requestId &&
+    event.session_id === pending.targetSessionId && event.payload.session_id === pending.targetSessionId
+}
+
+export function canSelectSavedSession(connected: boolean, busy: boolean, permissionPending: boolean,
+  restoring: boolean): boolean {
+  return connected && !busy && !permissionPending && !restoring
+}
+
+export function shouldShowStopButton(busy: boolean, sessionSwitching: boolean): boolean {
+  return busy && !sessionSwitching
+}
+
+export function composerPrimaryLabel(busy: boolean, showBusyLabel: boolean, sessionSwitching: boolean, stopping: boolean): string {
+  if (stopping) return '停止请求中'
+  return busy && showBusyLabel && !sessionSwitching ? '运行中' : '发送'
+}
+
 const requestScopedEventTypes = new Set([
   'turn.accepted', 'turn.rejected', 'message.user', 'assistant.delta', 'assistant.final',
   'tool.started', 'tool.finished', 'tool.error', 'permission.required', 'permission.accepted', 'permission.resolved',
-  'command.output', 'command.error', 'turn.stopped', 'session.state',
+  'command.output', 'command.error', 'turn.stopped', 'session.state', 'session.listed',
+  'session.trash_listed', 'session.reordered', 'session.renamed', 'session.trashed', 'session.trash.restored', 'session.trash.deleted',
 ])
 
 export function isRequestScopedEvent(type: string): boolean {
@@ -394,6 +483,13 @@ export function permissionEventMatches(
 const fields: Record<string, { required: string[]; optional?: string[] }> = {
   'connection.ready': { required: ['protocol_version', 'busy'], optional: ['active_request_id'] },
   'session.snapshot': { required: ['session_id', 'mode', 'busy', 'messages', 'tool_records', 'history_truncated'] },
+  'session.listed': { required: ['sessions', 'truncated'] },
+  'session.trash_listed': { required: ['sessions', 'truncated', 'total_count'] },
+  'session.reordered': { required: ['session_id'] },
+  'session.renamed': { required: ['session_id', 'title'] },
+  'session.trashed': { required: ['session_id'] },
+  'session.trash.restored': { required: ['session_id'] },
+  'session.trash.deleted': { required: ['total_count', 'deleted_count', 'failed_count', 'deleted_session_ids', 'failed', 'truncated'] },
   'session.state': { required: ['busy'], optional: [
     'mode', 'cancel_requested', 'active_request_id', 'end_reason', 'message_id', 'output_bytes', 'output_sha256', 'finish_reason',
   ] },
@@ -430,7 +526,8 @@ export function parseEnvelope(raw: string): Envelope | null {
         keys.some((key) => !schema.required.includes(key) && !schema.optional?.includes(key))) return null
     if (candidate.request_id !== undefined && typeof candidate.request_id !== 'string') return null
     if (candidate.session_id !== undefined && typeof candidate.session_id !== 'string') return null
-    if (['permission.required', 'permission.accepted', 'permission.resolved'].includes(candidate.type) &&
+    if (['permission.required', 'permission.accepted', 'permission.resolved', 'session.listed', 'session.trash_listed',
+         'session.reordered', 'session.renamed', 'session.trashed', 'session.trash.restored', 'session.trash.deleted'].includes(candidate.type) &&
         (typeof candidate.request_id !== 'string' || typeof candidate.session_id !== 'string')) return null
     if (candidate.type === 'server.error' &&
         ((payload.confirmation_id !== undefined && (typeof payload.confirmation_id !== 'string' || payload.confirmation_id.length > 128)) ||
@@ -438,6 +535,39 @@ export function parseEnvelope(raw: string): Envelope | null {
     if (candidate.type === 'permission.required' || candidate.type === 'permission.accepted' || candidate.type === 'permission.resolved') {
       if (typeof payload.confirmation_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(payload.confirmation_id) ||
           typeof payload.tool_call_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(payload.tool_call_id)) return null
+    }
+    if (candidate.type === 'session.listed' || candidate.type === 'session.trash_listed') {
+      if (!Array.isArray(payload.sessions) || payload.sessions.length > 256 || typeof payload.truncated !== 'boolean' ||
+          (candidate.type === 'session.trash_listed' && (!Number.isSafeInteger(payload.total_count) || Number(payload.total_count) < payload.sessions.length))) return null
+      for (const row of payload.sessions) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+        const item = row as Record<string, unknown>
+        const expectedKeys = candidate.type === 'session.listed'
+          ? 'message_count,session_id,title,updated_at' : 'deleted_at,message_count,session_id,title'
+        const timestampKey = candidate.type === 'session.listed' ? 'updated_at' : 'deleted_at'
+        if (Object.keys(item).sort().join(',') !== expectedKeys ||
+            typeof item.session_id !== 'string' || !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(item.session_id) ||
+            typeof item.title !== 'string' || item.title.length > 120 ||
+            typeof item[timestampKey] !== 'string' || String(item[timestampKey]).length > 64 ||
+            !Number.isSafeInteger(item.message_count) || Number(item.message_count) < 0) return null
+      }
+    }
+    if (['session.reordered', 'session.trashed', 'session.trash.restored'].includes(candidate.type) &&
+        (typeof payload.session_id !== 'string' || !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(payload.session_id))) return null
+    if (candidate.type === 'session.renamed' &&
+        (typeof payload.session_id !== 'string' || !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(payload.session_id) ||
+         typeof payload.title !== 'string' || payload.title.length < 1 || payload.title.length > 64 || payload.title.trim() !== payload.title)) return null
+    if (candidate.type === 'session.trash.deleted') {
+      if (![payload.total_count, payload.deleted_count, payload.failed_count].every(value => Number.isSafeInteger(value) && Number(value) >= 0) ||
+          Number(payload.deleted_count) + Number(payload.failed_count) !== Number(payload.total_count) ||
+          !Array.isArray(payload.deleted_session_ids) || payload.deleted_session_ids.length > 256 ||
+          !Array.isArray(payload.failed) || payload.failed.length > 256 || typeof payload.truncated !== 'boolean') return null
+      if (payload.deleted_session_ids.some(id => typeof id !== 'string' || !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(id))) return null
+      if (payload.failed.some(row => !row || typeof row !== 'object' || Array.isArray(row) ||
+          Object.keys(row as Record<string, unknown>).sort().join(',') !== 'code,session_id' ||
+          typeof (row as Record<string, unknown>).session_id !== 'string' ||
+          !/^\d{8}-\d{6}-[a-z0-9]{4}$/.test(String((row as Record<string, unknown>).session_id)) ||
+          typeof (row as Record<string, unknown>).code !== 'string' || String((row as Record<string, unknown>).code).length > 64)) return null
     }
     if (candidate.type === 'permission.required' &&
         (!Number.isSafeInteger(payload.expires_in_seconds) || Number(payload.expires_in_seconds) < 0 ||

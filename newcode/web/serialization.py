@@ -12,6 +12,7 @@ from newcode.agent.events import (
     AgentToolError, AgentToolResult,
 )
 from newcode.context.redaction import redact_text, redact_value
+from newcode.persistence import MAX_SESSION_TITLE_CHARS
 from newcode.session import ChatSession
 
 
@@ -29,6 +30,71 @@ MAX_SNAPSHOT_CHAT_BYTES = 38 * 1024
 MAX_SNAPSHOT_TOOL_BYTES = 8 * 1024
 MAX_SNAPSHOT_TOOL_RECORDS = 8
 MAX_SNAPSHOT_TOOL_DETAIL_CHARS = 512
+MAX_SESSION_LIST_ITEMS = 256
+MAX_SESSION_LIST_BYTES = 48 * 1024
+
+
+def safe_session_list(summaries: object, sensitive_values=()) -> dict[str, Any]:
+    """Project safe archive summaries and cap their websocket size."""
+
+    try:
+        items = tuple(summaries)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        items = ()
+    rows: list[dict[str, Any]] = []
+    truncated = len(items) > MAX_SESSION_LIST_ITEMS
+    for summary in items[:MAX_SESSION_LIST_ITEMS]:
+        session_id = getattr(summary, "session_id", None)
+        updated_at = getattr(summary, "updated_at", None)
+        message_count = getattr(summary, "message_count", None)
+        if (not isinstance(session_id, str) or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", session_id) is None
+                or type(message_count) is not int or message_count < 0 or updated_at is None):
+            continue
+        title = safe_text(
+            getattr(summary, "title", "\u5df2\u5f52\u6863\u4f1a\u8bdd"),
+            sensitive_values,
+            limit=MAX_SESSION_TITLE_CHARS,
+        )
+        updated = safe_text(updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
+                            sensitive_values, limit=64)
+        row = {"session_id": session_id, "title": title, "updated_at": updated,
+               "message_count": message_count}
+        candidate = {"sessions": [*rows, row], "truncated": truncated}
+        if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_SESSION_LIST_BYTES:
+            truncated = True
+            break
+        rows.append(row)
+    return {"sessions": rows, "truncated": truncated}
+
+
+def safe_trash_list(summaries: object, sensitive_values=()) -> dict[str, Any]:
+    """只公开当前工作区回收站的短标题、删除时间和消息数。"""
+
+    try:
+        items = tuple(summaries)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        items = ()
+    rows: list[dict[str, Any]] = []
+    truncated = len(items) > MAX_SESSION_LIST_ITEMS
+    for summary in items[:MAX_SESSION_LIST_ITEMS]:
+        session_id = getattr(summary, "session_id", None)
+        deleted_at = getattr(summary, "deleted_at", None)
+        message_count = getattr(summary, "message_count", None)
+        if (not isinstance(session_id, str) or re.fullmatch(r"\d{8}-\d{6}-[a-z0-9]{4}", session_id) is None
+                or type(message_count) is not int or message_count < 0 or deleted_at is None):
+            continue
+        title = safe_text(getattr(summary, "title", "已归档会话"), sensitive_values,
+                          limit=MAX_SESSION_TITLE_CHARS)
+        deleted = safe_text(deleted_at.isoformat() if hasattr(deleted_at, "isoformat") else deleted_at,
+                            sensitive_values, limit=64)
+        row = {"session_id": session_id, "title": title, "deleted_at": deleted,
+               "message_count": message_count}
+        candidate = {"sessions": [*rows, row], "truncated": truncated}
+        if len(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_SESSION_LIST_BYTES:
+            truncated = True
+            break
+        rows.append(row)
+    return {"sessions": rows, "truncated": truncated, "total_count": len(items)}
 
 
 def safe_text(value: object, sensitive_values=(), *, limit: int | None = MAX_EVENT_TEXT) -> str:

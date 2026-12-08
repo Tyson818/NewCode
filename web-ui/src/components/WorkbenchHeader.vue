@@ -8,9 +8,10 @@ defineProps<{
   toolsOpen: boolean
   hasPermission: boolean
   permissionOpen: boolean
+  historyOpen: boolean
 }>()
 
-defineEmits<{ toggleTools: []; togglePermission: [] }>()
+defineEmits<{ toggleTools: []; togglePermission: []; toggleHistory: [] }>()
 </script>
 
 <template>
@@ -27,6 +28,9 @@ defineEmits<{ toggleTools: []; togglePermission: [] }>()
       <el-tag v-if="busy" type="warning" effect="plain">{{ cancelRequested ? '停止请求中' : '执行中' }}</el-tag>
     </div>
     <div class="header-actions">
+      <el-button id="history-entry" plain aria-controls="session-sidebar" :aria-expanded="historyOpen" @click="$emit('toggleHistory')">
+        {{ historyOpen ? '收起会话' : '历史会话' }}
+      </el-button>
       <el-button v-if="hasPermission" id="permission-entry" class="permission-entry" type="warning" plain
         aria-controls="permission-panel" :aria-expanded="permissionOpen" @click="$emit('togglePermission')">
         {{ permissionOpen ? '收起权限确认' : '待权限确认' }}
