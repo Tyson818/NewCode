@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
 from newcode.application import ApplicationService
+from newcode.persistence import SessionArchiveError
 from newcode.web.protocol import (
     MAX_FRAME_BYTES, ProtocolError, parse_client_message,
 )
@@ -133,7 +134,8 @@ def create_web_app(
                     try:
                         client_message = parse_client_message(raw)
                     except ProtocolError as exc:
-                        runtime._publish("server.error", {"code": exc.code})
+                        runtime._publish("server.error", {"code": exc.code}, request_id=exc.request_id,
+                                         session_id=runtime.session_id if exc.request_id else None)
                         continue
                     kind = client_message.type
                     fields = client_message.fields
@@ -141,6 +143,67 @@ def create_web_app(
                         runtime._publish("server.error", {"code": "web_message_invalid"})
                     elif kind == "connection.ping":
                         runtime._publish("connection.pong", {})
+                    elif kind == "session.list":
+                        runtime.publish_session_list(fields["request_id"])
+                    elif kind == "session.trash.list":
+                        runtime.publish_trash_list(fields["request_id"])
+                    elif kind in {"session.rename", "session.reorder", "session.trash", "session.trash.restore",
+                                  "session.trash.delete", "session.trash.delete_many", "session.trash.empty"}:
+                        request_id = fields["request_id"]
+                        archive = application.components.get("session_archive")
+                        if archive is None:
+                            runtime._publish("server.error", {"code": "session_archive_failed"},
+                                             request_id=request_id, session_id=runtime.session_id)
+                            continue
+                        if not runtime.begin_session_operation():
+                            runtime._publish("server.error", {"code": "session_busy"},
+                                             request_id=request_id, session_id=runtime.session_id)
+                            continue
+                        task = asyncio.create_task(asyncio.to_thread(
+                            _run_session_operation, archive, kind, fields, runtime.session_id,
+                        ))
+                        release_reservation = True
+                        try:
+                            result = await asyncio.shield(task)
+                        except asyncio.CancelledError:
+                            release_reservation = False
+                            task.add_done_callback(lambda _task: runtime.end_session_operation())
+                            raise
+                        except SessionArchiveError as exc:
+                            runtime._publish("server.error", {"code": exc.code}, request_id=request_id,
+                                             session_id=runtime.session_id)
+                        except Exception:
+                            runtime._publish("server.error", {"code": "session_archive_failed"}, request_id=request_id,
+                                             session_id=runtime.session_id)
+                        else:
+                            if kind == "session.reorder":
+                                runtime._publish("session.reordered", {"session_id": fields["session_id"]},
+                                                 request_id=request_id, session_id=runtime.session_id)
+                            elif kind == "session.rename":
+                                runtime._publish("session.renamed", {
+                                    "session_id": fields["session_id"],
+                                    "title": str(result)[:64],
+                                }, request_id=request_id, session_id=runtime.session_id)
+                            elif kind == "session.trash":
+                                runtime._publish("session.trashed", {"session_id": fields["session_id"]},
+                                                 request_id=request_id, session_id=runtime.session_id)
+                            elif kind == "session.trash.restore":
+                                runtime._publish("session.trash.restored", {"session_id": fields["session_id"]},
+                                                 request_id=request_id, session_id=runtime.session_id)
+                            else:
+                                results = tuple(result)
+                                deleted_ids = [item.session_id for item in results if item.success]
+                                failed = [{"session_id": item.session_id, "code": item.code or "session_archive_failed"}
+                                          for item in results if not item.success]
+                                runtime._publish("session.trash.deleted", {
+                                    "total_count": len(results), "deleted_count": len(deleted_ids),
+                                    "failed_count": len(failed), "deleted_session_ids": deleted_ids[:256],
+                                    "failed": failed[:256],
+                                    "truncated": len(deleted_ids) > 256 or len(failed) > 256,
+                                }, request_id=request_id, session_id=runtime.session_id)
+                        finally:
+                            if release_reservation:
+                                runtime.end_session_operation()
                     elif kind == "turn.submit":
                         request_id = fields["request_id"]
                         if request_id in seen_request_ids:
@@ -212,6 +275,29 @@ def create_web_app(
         app.mount("/", StaticFiles(directory=str(frontend_dist), html=True, follow_symlink=False), name="web-frontend")
 
     return app
+
+
+def _run_session_operation(archive, kind: str, fields: dict[str, Any], active_session_id: str):
+    """只把经协议验证的 session ID 交给受控归档 API，不接受路径。"""
+
+    if kind == "session.reorder":
+        archive.reorder(fields["session_id"], before_session_id=fields["before_session_id"])
+        return None
+    if kind == "session.rename":
+        return archive.rename_title(fields["session_id"], fields["title"])
+    if kind == "session.trash":
+        archive.move_to_trash(fields["session_id"], active_session_id=active_session_id)
+        return None
+    if kind == "session.trash.restore":
+        archive.restore_from_trash(fields["session_id"])
+        return None
+    if kind == "session.trash.delete":
+        return (archive.permanently_delete(fields["session_id"], active_session_id=active_session_id),)
+    if kind == "session.trash.delete_many":
+        return archive.permanently_delete_many(fields["session_ids"], active_session_id=active_session_id)
+    if kind == "session.trash.empty":
+        return archive.empty_trash(active_session_id=active_session_id)
+    raise SessionArchiveError("web_message_invalid")
 
 
 def _validated_frontend_dist(candidate: Path) -> Path | None:

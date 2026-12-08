@@ -738,6 +738,9 @@ def test_executor_write_failure_is_fed_back_and_visible_without_file(tmp_path):
 def test_session_allow_is_cleared_on_web_session_switch(tmp_path):
     provider = _ToolProvider()
     application = _real_application(tmp_path, provider)
+    archive = application.components["session_archive"]
+    archive.create(application.components["session"], suffix_factory=lambda: "xy12")
+    archive.checkpoint(application.components["session"])
     app = create_web_app(application, port=8765, access_token="t" * 48)
     with TestClient(app) as client:
         with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
@@ -757,10 +760,27 @@ def test_session_allow_is_cleared_on_web_session_switch(tmp_path):
             while not any(event["type"] == "session.state" and event["payload"].get("busy") is False for event in seen):
                 seen.append(websocket.receive_json())
             assert len(application.components["permission_manager"].session_rules.rules) == 1
+            previous_session_id = application.components["session"].session_id
             websocket.send_json({"type": "turn.submit", "request_id": "clear-1", "text": "/clear"})
-            while not any(event["type"] == "command.output" and "新会话" in event["payload"]["text"] for event in seen):
+            while not (any(event["type"] == "command.output" and "新会话" in event["payload"]["text"]
+                            and event.get("request_id") == "clear-1" for event in seen)
+                       and any(event["type"] == "session.snapshot" and event.get("request_id") == "clear-1"
+                               for event in seen)):
                 seen.append(websocket.receive_json())
             assert len(application.components["permission_manager"].session_rules.rules) == 0
+            cleared = next(event for event in seen if event["type"] == "session.snapshot" and
+                           event.get("request_id") == "clear-1")
+            new_session_id = cleared["payload"]["session_id"]
+            assert new_session_id != previous_session_id and cleared["payload"]["messages"] == []
+            assert (application.components["session_archive"].sessions_root /
+                    f"{previous_session_id}.jsonl").is_file()
+            assert (application.components["session_archive"].sessions_root /
+                    f"{new_session_id}.jsonl").is_file()
+            websocket.send_json({"type": "session.list", "request_id": "clear-list"})
+            cleared_list = _wait_web_event(websocket, lambda event: event["type"] == "session.listed" and
+                                           event.get("request_id") == "clear-list", seen)
+            ids = [row["session_id"] for row in cleared_list["payload"]["sessions"]]
+            assert ids[0] == new_session_id and ids.index(previous_session_id) > 0
 
 
 def test_slash_command_uses_existing_dispatcher_without_provider_call(tmp_path):
@@ -986,3 +1006,430 @@ def test_two_successful_tools_long_final_is_integrity_bound_and_snapshot_restora
     assert provider.requests[1][-1].role == "tool" and provider.requests[1][-1].tool_call_id == "read-1"
     assert provider.requests[2][-1].role == "tool" and provider.requests[2][-1].tool_call_id == "read-2"
     assert safe_session_snapshot(application.components["session"], mode="do", busy=False)["messages"][-1]["message_id"] == final["payload"]["message_id"]
+
+
+def test_authenticated_session_list_resume_and_followup_turn_stay_in_selected_archive(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from newcode.providers.base import FinishReasonEvent, TextDelta
+    from newcode.session import ChatSession
+
+    class FakeProvider:
+        calls = 0
+
+        def stream_chat(self, messages, tools=None, allow_tool_calls=True):
+            self.calls += 1
+            user = next(message.content for message in reversed(messages) if message.role == "user")
+            yield TextDelta(f"收到：{user}")
+            yield FinishReasonEvent("stop")
+
+    provider = FakeProvider()
+    application = _real_application(tmp_path, provider)
+    archive = application.components["session_archive"]
+    old = ChatSession()
+    old_question = "ALPHA 归档中的问题。正文不得完整出现在列表标题中：" + "这是一段正文" * 20
+    old.add_user_message(old_question)
+    old.add_assistant_message("旧会话的回答")
+    target_id = archive.create(old, now=datetime.now(timezone.utc), suffix_factory=lambda: "ab12")
+    archive.checkpoint(old)
+    older = ChatSession()
+    older.add_user_message("BETA 归档中的问题，不得完整进入侧栏标题")
+    older_time = datetime.now(timezone.utc) - timedelta(days=1)
+    older_id = archive.create(older, now=older_time,
+                              suffix_factory=lambda: "cd34")
+    archive.checkpoint(older, now=older_time)
+    foreign_root = Path(application.components["tool_context"].workspace_root).parent / "foreign-workspace"
+    foreign_root.mkdir()
+    foreign_archive = type(archive)(foreign_root, sessions_root=archive.sessions_root)
+    foreign_session = ChatSession()
+    foreign_session.add_user_message("跨工作区会话正文不得出现在列表")
+    foreign_archive.create(foreign_session, now=datetime.now(timezone.utc), suffix_factory=lambda: "ef56")
+    foreign_archive.checkpoint(foreign_session)
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
+            websocket.send_json({"type": "auth", "token": "t" * 48})
+            assert websocket.receive_json()["type"] == "connection.ready"
+            assert websocket.receive_json()["type"] == "session.snapshot"
+            websocket.send_json({"type": "session.list", "request_id": "list-1"})
+            listed = _wait_web_event(websocket, lambda event: event["type"] == "session.listed", seen)
+            assert listed["request_id"] == "list-1"
+            assert [row["session_id"] for row in listed["payload"]["sessions"]] == [target_id, older_id]
+            assert listed["payload"]["sessions"][0]["title"] == old_question[:64]
+            assert old_question not in json.dumps(listed["payload"], ensure_ascii=False)
+
+            websocket.send_json({"type": "turn.submit", "request_id": "resume-1", "text": f"/resume {target_id}"})
+            resumed = _wait_web_event(websocket, lambda event: event["type"] == "session.snapshot" and
+                                      event.get("request_id") == "resume-1", seen)
+            assert resumed["session_id"] == target_id
+            assert resumed["payload"]["session_id"] == target_id
+            assert [row["content"] for row in resumed["payload"]["messages"]] == [old_question, "旧会话的回答"]
+
+            websocket.send_json({"type": "turn.submit", "request_id": "follow-1", "text": "续聊新问题"})
+            completed = _wait_web_event(websocket, lambda event: event["type"] == "session.snapshot" and
+                                        event.get("request_id") == "follow-1", seen)
+            assert completed["session_id"] == target_id
+            assert provider.calls == 1
+            restored = archive.restore(target_id)
+            assert restored.session is not None
+            assert restored.session.messages[-2].content == "续聊新问题", ascii(
+                [(message.role, message.content) for message in restored.session.messages]
+            )
+            assert restored.session.messages[-1].content == "收到：续聊新问题", ascii(
+                [(message.role, message.content) for message in restored.session.messages]
+            )
+            websocket.send_json({"type": "session.list", "request_id": "list-after-followup"})
+            after_followup = _wait_web_event(websocket, lambda event: event["type"] == "session.listed" and
+                                             event.get("request_id") == "list-after-followup", seen)
+            assert [row["session_id"] for row in after_followup["payload"]["sessions"][:2]] == [target_id, older_id]
+
+            # 重复切换只改变当前会话，不改变服务端返回的完整顺序。
+            import time
+            for index, session_id in enumerate((older_id, target_id, older_id, target_id), start=1):
+                request_id = f"resume-repeat-{index}"
+                websocket.send_json({"type": "turn.submit", "request_id": request_id,
+                                     "text": f"/resume {session_id}"})
+                switched = _wait_web_event(websocket, lambda event: event["type"] == "session.snapshot" and
+                                           event.get("request_id") == request_id, seen)
+                assert switched["session_id"] == session_id
+                deadline = time.monotonic() + 5
+                while app.state.runtime.is_busy and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert app.state.runtime.is_busy is False, f"resume request did not finish: {request_id}"
+                list_request = f"list-repeat-{index}"
+                websocket.send_json({"type": "session.list", "request_id": list_request})
+                stable = _wait_web_event(websocket, lambda event: event["type"] == "session.listed" and
+                                         event.get("request_id") == list_request, seen)
+                assert [row["session_id"] for row in stable["payload"]["sessions"][:2]] == [target_id, older_id]
+
+
+def test_sidebar_protocol_rejection_is_correlated_and_preserves_session(tmp_path):
+    class NeverCalledProvider:
+        def stream_chat(self, *args, **kwargs):
+            raise AssertionError("sidebar protocol rejection must not reach the Provider")
+
+    application = _real_application(tmp_path, NeverCalledProvider())
+    archive = application.components["session_archive"]
+    saved = ChatSession()
+    saved.add_user_message("只用于协议拒绝测试")
+    session_id = archive.create(saved, suffix_factory=lambda: "ab12")
+    archive.checkpoint(saved)
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
+            websocket.send_json({"type": "auth", "token": "t" * 48})
+            websocket.receive_json(); websocket.receive_json()
+            # 注入一个额外 path 字段来复现 schema 拒绝；服务器不得接收或执行文件操作。
+            websocket.send_json({"type": "session.trash", "request_id": "trash-invalid-1",
+                                "session_id": session_id, "path": "C:/private"})
+            rejected = _wait_web_event(websocket, lambda event: event["type"] == "server.error" and
+                                       event.get("request_id") == "trash-invalid-1", seen)
+            assert rejected["payload"]["code"] == "web_message_invalid"
+            assert archive.restore(session_id).session is not None
+            websocket.send_json({"type": "session.list", "request_id": "after-invalid"})
+            listed = _wait_web_event(websocket, lambda event: event["type"] == "session.listed" and
+                                     event.get("request_id") == "after-invalid", seen)
+            assert [row["session_id"] for row in listed["payload"]["sessions"]] == [session_id]
+
+
+def test_invalid_sidebar_operation_is_correlated_and_does_not_mutate_archive(tmp_path):
+    from newcode.session import ChatSession
+
+    application = _real_application(tmp_path, object())
+    archive = application.components["session_archive"]
+    saved = ChatSession()
+    saved.add_user_message("仅用于协议拒绝测试")
+    session_id = archive.create(saved, suffix_factory=lambda: "ab12")
+    archive.checkpoint(saved)
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
+            websocket.send_json({"type": "auth", "token": "t" * 48})
+            websocket.receive_json(); websocket.receive_json()
+            # 模拟 UI/旧构建多传了一个字段；固定 schema 必须继续拒绝，不能执行删除。
+            websocket.send_json({"type": "session.trash", "request_id": "trash-invalid-1",
+                                "session_id": session_id, "path": "C:/private"})
+            rejected = _wait_web_event(websocket, lambda event: event["type"] == "server.error" and
+                                       event.get("request_id") == "trash-invalid-1", seen)
+            assert rejected["payload"]["code"] == "web_message_invalid"
+            assert archive.restore(session_id).session is not None
+            websocket.send_json({"type": "session.list", "request_id": "after-invalid"})
+            listed = _wait_web_event(websocket, lambda event: event["type"] == "session.listed" and
+                                     event.get("request_id") == "after-invalid", seen)
+            assert [row["session_id"] for row in listed["payload"]["sessions"]] == [session_id]
+
+
+def test_failed_resume_keeps_current_session_and_reports_safe_error(tmp_path):
+    class NeverCalledProvider:
+        calls = 0
+
+        def stream_chat(self, *args, **kwargs):
+            self.calls += 1
+            raise AssertionError("Provider must not run for local resume command")
+
+    provider = NeverCalledProvider()
+    application = _real_application(tmp_path, provider)
+    original_id = application.components["session"].session_id
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
+            websocket.send_json({"type": "auth", "token": "t" * 48})
+            websocket.receive_json()
+            websocket.receive_json()
+            websocket.send_json({"type": "turn.submit", "request_id": "resume-missing", "text": "/resume 20261208-123456-ab12"})
+            error = _wait_web_event(websocket, lambda event: event["type"] == "command.error" and
+                                    event.get("request_id") == "resume-missing", seen)
+            assert error["payload"]["code"] == "session_restore_failed"
+            snapshot = _wait_web_event(websocket, lambda event: event["type"] == "session.snapshot" and
+                                       event.get("request_id") == "resume-missing", seen)
+            assert snapshot["session_id"] == original_id
+            assert application.components["session"].session_id == original_id
+            assert provider.calls == 0
+
+
+def test_session_list_is_available_while_turn_busy_but_resume_is_rejected(tmp_path):
+    from threading import Event
+    from newcode.providers.base import FinishReasonEvent, TextDelta
+
+    started = Event()
+    release = Event()
+
+    class SlowProvider:
+        calls = 0
+
+        def stream_chat(self, messages, tools=None, allow_tool_calls=True):
+            self.calls += 1
+            if self.calls == 1:
+                started.set()
+                release.wait(5)
+            yield TextDelta("完成")
+            yield FinishReasonEvent("stop")
+
+    provider = SlowProvider()
+    application = _real_application(tmp_path, provider)
+    archive = application.components["session_archive"]
+    archived = ChatSession()
+    archived.add_user_message("must not be removed while busy")
+    archived_id = archive.create(archived, suffix_factory=lambda: "mn34")
+    archive.checkpoint(archived)
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
+                websocket.send_json({"type": "auth", "token": "t" * 48})
+                websocket.receive_json()
+                websocket.receive_json()
+                websocket.send_json({"type": "turn.submit", "request_id": "slow-1", "text": "slow"})
+                assert started.wait(3)
+                websocket.send_json({"type": "session.list", "request_id": "list-busy"})
+                listed = _wait_web_event(websocket, lambda event: event["type"] == "session.listed", seen)
+                assert listed["request_id"] == "list-busy"
+                websocket.send_json({"type": "session.trash", "request_id": "trash-busy", "session_id": archived_id})
+                busy_mutation = _wait_web_event(websocket, lambda event: event["type"] == "server.error" and
+                                                event.get("request_id") == "trash-busy", seen)
+                assert busy_mutation["payload"]["code"] == "session_busy"
+                assert (archive.sessions_root / f"{archived_id}.jsonl").exists()
+                websocket.send_json({"type": "turn.submit", "request_id": "resume-busy", "text": "/resume 20261208-123456-ab12"})
+                rejected = _wait_web_event(websocket, lambda event: event["type"] == "turn.rejected" and
+                                           event.get("request_id") == "resume-busy", seen)
+                assert rejected["payload"]["code"] == "session_busy"
+                assert application.components["session"].session_id == "20261020-120000-ab12"
+                release.set()
+                _wait_web_event(websocket, lambda event: event["type"] == "session.state" and
+                                event.get("request_id") == "slow-1" and event["payload"].get("busy") is False, seen)
+    finally:
+        release.set()
+
+
+def test_web_session_order_trash_restore_and_physical_delete_are_workspace_scoped(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from newcode.session import ChatSession
+    from newcode.persistence import SessionArchive
+
+    class NeverCalledProvider:
+        def stream_chat(self, *args, **kwargs):
+            raise AssertionError("local session operations must not call Provider")
+
+    application = _real_application(tmp_path, NeverCalledProvider())
+    archive = application.components["session_archive"]
+    now = datetime.now(timezone.utc)
+    active_session = application.components["session"]
+    active_session.add_user_message("active session must survive empty trash")
+    active_id = archive.create(active_session, now=now - timedelta(minutes=10), suffix_factory=lambda: "zz99")
+    archive.checkpoint(active_session, now=now - timedelta(minutes=10))
+
+    def create_session(suffix, text, created):
+        item = ChatSession()
+        item.add_user_message(text)
+        item.add_assistant_message("回答：" + text[:24])
+        session_id = archive.create(item, now=created, suffix_factory=lambda: suffix)
+        archive.checkpoint(item, now=created)
+        return session_id
+
+    old_question = "OLD_ARCHIVE 私密正文不应完整出现在列表标题中。" + "更长的提问内容" * 24
+    old_id = create_session("aa11", old_question, now - timedelta(minutes=3))
+    newer_id = create_session("bb22", "NEW_ARCHIVE", now - timedelta(minutes=1))
+    foreign_root = tmp_path / "foreign"
+    foreign_root.mkdir()
+    foreign_archive = SessionArchive(foreign_root, sessions_root=archive.sessions_root)
+    foreign = ChatSession()
+    foreign.add_user_message("FOREIGN_ARCHIVE")
+    foreign_id = foreign_archive.create(foreign, now=now, suffix_factory=lambda: "cc33")
+    foreign_archive.checkpoint(foreign)
+
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as ws:
+            ws.send_json({"type": "auth", "token": "t" * 48})
+            ws.receive_json(); ws.receive_json()
+
+            ws.send_json({"type": "session.list", "request_id": "order-list-1"})
+            listed = _wait_web_event(ws, lambda event: event["type"] == "session.listed" and
+                                     event.get("request_id") == "order-list-1", seen)
+            assert [row["session_id"] for row in listed["payload"]["sessions"][:2]] == [newer_id, old_id]
+
+            ws.send_json({"type": "session.rename", "request_id": "rename-old", "session_id": old_id,
+                          "title": "  人工标题  "})
+            renamed = _wait_web_event(ws, lambda event: event["type"] == "session.renamed" and
+                                      event.get("request_id") == "rename-old", seen)
+            assert renamed["payload"] == {"session_id": old_id, "title": "人工标题"}
+            ws.send_json({"type": "session.list", "request_id": "renamed-list"})
+            renamed_list = _wait_web_event(ws, lambda event: event["type"] == "session.listed" and
+                                           event.get("request_id") == "renamed-list", seen)
+            assert [row["session_id"] for row in renamed_list["payload"]["sessions"][:2]] == [newer_id, old_id]
+            assert next(row["title"] for row in renamed_list["payload"]["sessions"]
+                        if row["session_id"] == old_id) == "人工标题"
+
+            ws.send_json({"type": "session.trash", "request_id": "trash-active",
+                          "session_id": active_session.session_id})
+            active_rejected = _wait_web_event(ws, lambda event: event["type"] == "server.error" and
+                                              event.get("request_id") == "trash-active", seen)
+            assert active_rejected["payload"]["code"] == "session_is_active"
+            assert (archive.sessions_root / f"{active_id}.jsonl").exists()
+
+            ws.send_json({"type": "session.reorder", "request_id": "order-1", "session_id": old_id,
+                          "before_session_id": newer_id})
+            _wait_web_event(ws, lambda event: event["type"] == "session.reordered" and event.get("request_id") == "order-1", seen)
+            ws.send_json({"type": "session.list", "request_id": "order-list-2"})
+            listed = _wait_web_event(ws, lambda event: event["type"] == "session.listed" and
+                                     event.get("request_id") == "order-list-2", seen)
+            assert [row["session_id"] for row in listed["payload"]["sessions"][:2]] == [old_id, newer_id]
+            ws.send_json({"type": "session.reorder", "request_id": "order-append", "session_id": old_id,
+                          "before_session_id": None})
+            _wait_web_event(ws, lambda event: event["type"] == "session.reordered" and
+                            event.get("request_id") == "order-append", seen)
+            assert [item.session_id for item in archive.list_recoverable()] == [newer_id, active_id, old_id]
+            ws.send_json({"type": "session.reorder", "request_id": "order-restore", "session_id": old_id,
+                          "before_session_id": newer_id})
+            _wait_web_event(ws, lambda event: event["type"] == "session.reordered" and
+                            event.get("request_id") == "order-restore", seen)
+
+            ws.send_json({"type": "session.trash", "request_id": "trash-foreign", "session_id": foreign_id})
+            rejected = _wait_web_event(ws, lambda event: event["type"] == "server.error" and
+                                       event.get("request_id") == "trash-foreign", seen)
+            assert rejected["payload"]["code"] == "session_not_found"
+            assert (archive.sessions_root / f"{foreign_id}.jsonl").exists()
+
+            ws.send_json({"type": "session.trash", "request_id": "trash-1", "session_id": old_id})
+            _wait_web_event(ws, lambda event: event["type"] == "session.trashed" and event.get("request_id") == "trash-1", seen)
+            # Locate the workspace-hashed trash directory without trusting a client path.
+            trash_dir = next(path for path in archive.sessions_root.glob(".trash-*") if path.is_dir())
+            trash_file = trash_dir / f"{old_id}.jsonl"
+            assert not (archive.sessions_root / f"{old_id}.jsonl").exists() and trash_file.exists()
+            ws.send_json({"type": "session.list", "request_id": "after-trash-list"})
+            active_rows = _wait_web_event(ws, lambda event: event["type"] == "session.listed" and
+                                          event.get("request_id") == "after-trash-list", seen)
+            assert old_id not in {row["session_id"] for row in active_rows["payload"]["sessions"]}
+            assert archive.restore(old_id).session is None
+            original_active_id = application.components["session"].session_id
+            ws.send_json({"type": "turn.submit", "request_id": "resume-trashed", "text": f"/resume {old_id}"})
+            failed_resume = _wait_web_event(ws, lambda event: event["type"] == "command.error" and
+                                            event.get("request_id") == "resume-trashed", seen)
+            assert failed_resume["payload"]["code"] == "session_restore_failed"
+            unchanged = _wait_web_event(ws, lambda event: event["type"] == "session.snapshot" and
+                                        event.get("request_id") == "resume-trashed", seen)
+            assert unchanged["session_id"] == original_active_id
+            assert application.components["session"].session_id == original_active_id
+            ws.send_json({"type": "session.trash.list", "request_id": "trash-list-1"})
+            recycled = _wait_web_event(ws, lambda event: event["type"] == "session.trash_listed" and
+                                       event.get("request_id") == "trash-list-1", seen)
+            assert [row["session_id"] for row in recycled["payload"]["sessions"]] == [old_id]
+            assert old_question not in json.dumps(recycled["payload"], ensure_ascii=False)
+            assert len(recycled["payload"]["sessions"][0]["title"]) <= 64
+
+            ws.send_json({"type": "session.trash.restore", "request_id": "restore-1", "session_id": old_id})
+            _wait_web_event(ws, lambda event: event["type"] == "session.trash.restored" and event.get("request_id") == "restore-1", seen)
+            assert (archive.sessions_root / f"{old_id}.jsonl").exists() and not trash_file.exists()
+            assert archive.restore(old_id).session is not None
+
+            ws.send_json({"type": "session.trash", "request_id": "trash-2", "session_id": old_id})
+            _wait_web_event(ws, lambda event: event["type"] == "session.trashed" and event.get("request_id") == "trash-2", seen)
+            ws.send_json({"type": "session.trash.delete", "request_id": "delete-1", "session_id": old_id})
+            deleted = _wait_web_event(ws, lambda event: event["type"] == "session.trash.deleted" and
+                                      event.get("request_id") == "delete-1", seen)
+            assert deleted["payload"]["deleted_count"] == 1 and deleted["payload"]["failed_count"] == 0
+            assert not trash_file.exists()
+
+            ws.send_json({"type": "session.trash", "request_id": "trash-3", "session_id": newer_id})
+            _wait_web_event(ws, lambda event: event["type"] == "session.trashed" and event.get("request_id") == "trash-3", seen)
+            ws.send_json({"type": "session.trash.empty", "request_id": "empty-1"})
+            emptied = _wait_web_event(ws, lambda event: event["type"] == "session.trash.deleted" and
+                                      event.get("request_id") == "empty-1", seen)
+            assert emptied["payload"]["deleted_count"] == 1 and emptied["payload"]["failed_count"] == 0
+            assert not (archive.sessions_root / f"{newer_id}.jsonl").exists()
+            # Empty trash does not touch a normal archive, another workspace, or its files.
+            assert active_session.session_id == active_id
+            assert (archive.sessions_root / f"{active_id}.jsonl").exists()
+            assert (archive.sessions_root / f"{foreign_id}.jsonl").exists()
+
+
+def test_web_trash_partial_delete_keeps_failed_archive_and_reports_actual_results(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from newcode.session import ChatSession
+    from newcode.persistence import SessionArchive
+
+    class NeverCalledProvider:
+        def stream_chat(self, *args, **kwargs):
+            raise AssertionError("session trash must not call Provider")
+
+    application = _real_application(tmp_path, NeverCalledProvider())
+    archive = application.components["session_archive"]
+    created_ids = []
+    for suffix in ("dd44", "ee55"):
+        item = ChatSession(); item.add_user_message("safe title")
+        session_id = archive.create(item, now=datetime.now(timezone.utc), suffix_factory=lambda suffix=suffix: suffix)
+        archive.checkpoint(item)
+        archive.move_to_trash(session_id)
+        created_ids.append(session_id)
+    trash_dir = next(path for path in archive.sessions_root.glob(".trash-*") if path.is_dir())
+    failing_path = trash_dir / f"{created_ids[1]}.jsonl"
+    original_unlink = Path.unlink
+
+    def fail_one_archive(self, *args, **kwargs):
+        if self == failing_path:
+            raise PermissionError("controlled unlink failure")
+        return original_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_one_archive)
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    seen = []
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as ws:
+            ws.send_json({"type": "auth", "token": "t" * 48})
+            ws.receive_json(); ws.receive_json()
+            ws.send_json({"type": "session.trash.delete_many", "request_id": "partial-delete",
+                          "session_ids": created_ids})
+            result = _wait_web_event(ws, lambda event: event["type"] == "session.trash.deleted" and
+                                     event.get("request_id") == "partial-delete", seen)
+            assert result["payload"]["total_count"] == 2
+            assert result["payload"]["deleted_count"] == 1 and result["payload"]["failed_count"] == 1
+            assert result["payload"]["failed"] == [{"session_id": created_ids[1], "code": "session_archive_failed"}]
+            assert not (trash_dir / f"{created_ids[0]}.jsonl").exists()
+            assert failing_path.exists()
+            assert [item.session_id for item in archive.list_trash()] == [created_ids[1]]

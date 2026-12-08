@@ -125,6 +125,32 @@ def test_natural_turn_checkpoint_and_session_listing_are_safe(tmp_path: Path):
     assert memory.shutdown_calls == 1
 
 
+def test_new_session_preparation_keeps_current_archive_when_checkpoint_fails(tmp_path: Path, monkeypatch):
+    archive = _archive(tmp_path)
+    workspace = tmp_path / "workspace"
+    current = ChatSession()
+    current.add_user_message("must remain current")
+    current_id = archive.create(current, suffix_factory=lambda: "a1z9")
+    archive.checkpoint(current)
+    before = (archive.sessions_root / f"{current_id}.jsonl").read_bytes()
+    context = ContextManager(current, workspace)
+
+    def fail_checkpoint(_session):
+        raise RuntimeError("controlled archive failure")
+
+    monkeypatch.setattr(archive, "checkpoint", fail_checkpoint)
+    try:
+        cli._clear_session(current, context, archive, ToolContext(workspace))
+    except RuntimeError as exc:
+        assert str(exc) == "controlled archive failure"
+    else:
+        raise AssertionError("failed checkpoint must not create a replacement session")
+
+    assert current.session_id == current_id
+    assert (archive.sessions_root / f"{current_id}.jsonl").read_bytes() == before
+    assert [row.session_id for row in archive.list_recoverable()] == [current_id]
+
+
 def test_resume_restores_current_workspace_session_and_time_span_reminder(tmp_path: Path):
     archive = _archive(tmp_path)
     previous = ChatSession()

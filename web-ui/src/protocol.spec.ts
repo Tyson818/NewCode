@@ -1,7 +1,57 @@
 import { describe, expect, it } from 'vitest'
-import { finishStoppedReply, permissionFeedbackPhase, projectToolRecords, shouldSendComposer, toolEventKey, type ChatEntry, type Envelope } from './protocol'
+import { canSelectSavedSession, composerPrimaryLabel, createSessionRenameMessage, finishStoppedReply, newChatSnapshotMatches, normalizeSessionTitle, parseEnvelope, permissionFeedbackPhase, projectToolRecords, sessionRestoreSnapshotMatches, sessionRowsForLatestResponse, sessionsWithConfirmedNewChat, shouldSendComposer, shouldShowStopButton, toolEventKey, type ChatEntry, type Envelope } from './protocol'
 
 describe('工作台交互', () => {
+  it('新聊天只接受匹配且确实切换到空闲空会话的 /clear 快照', () => {
+    const pending = { requestId: 'clear-1', previousSessionId: '20261208-120000-ab12' }
+    const valid: Envelope = { type: 'session.snapshot', seq: 1, request_id: 'clear-1',
+      session_id: '20261208-120001-cd34', payload: { session_id: '20261208-120001-cd34', busy: false, messages: [] } }
+    expect(newChatSnapshotMatches(pending, valid)).toBe(true)
+    expect(newChatSnapshotMatches(pending, { ...valid, request_id: 'other' })).toBe(false)
+    expect(newChatSnapshotMatches(pending, { ...valid, session_id: pending.previousSessionId,
+      payload: { ...valid.payload, session_id: pending.previousSessionId } })).toBe(false)
+    expect(newChatSnapshotMatches(pending, { ...valid, payload: { ...valid.payload, messages: [{ role: 'user' }] } })).toBe(false)
+    expect(newChatSnapshotMatches(pending, { ...valid, payload: { ...valid.payload, busy: true } })).toBe(false)
+  })
+
+  it('新聊天只有服务端确认后才插入顶部，且其他条目的相对顺序不变', () => {
+    const alpha = { session_id: '20261208-120000-ab12', title: 'ALPHA', updated_at: '2026-12-08T12:00:00Z', message_count: 2 }
+    const beta = { ...alpha, session_id: '20261208-120001-cd34', title: 'BETA' }
+    expect(sessionsWithConfirmedNewChat([alpha, beta], null, 'now')).toEqual([alpha, beta])
+    expect(sessionsWithConfirmedNewChat([alpha, beta], '20261208-120002-ef56', 'now').map(row => row.session_id))
+      .toEqual(['20261208-120002-ef56', alpha.session_id, beta.session_id])
+    expect(sessionsWithConfirmedNewChat([alpha, beta], '20261208-120001-cd34', 'now'))
+      .toEqual([{ ...beta, title: '新聊天' }, alpha])
+  })
+
+  it('重命名请求字段固定，名称首尾清理且拒绝空名、超长和控制字符', () => {
+    expect(createSessionRenameMessage('rename-1', '20261208-120000-ab12', '标题')).toEqual({
+      type: 'session.rename', request_id: 'rename-1', session_id: '20261208-120000-ab12', title: '标题',
+    })
+    expect(normalizeSessionTitle('  新标题  ')).toBe('新标题')
+    expect(normalizeSessionTitle('x'.repeat(64))).toBe('x'.repeat(64))
+    expect(normalizeSessionTitle('  ')).toBeNull()
+    expect(normalizeSessionTitle('x'.repeat(65))).toBeNull()
+    expect(normalizeSessionTitle('a\nb')).toBeNull()
+    expect(parseEnvelope(JSON.stringify({ type: 'session.renamed', seq: 1, request_id: 'rename-1',
+      session_id: '20261208-120001-cd34', payload: { session_id: '20261208-120000-ab12', title: '新标题' } }))).not.toBeNull()
+    expect(parseEnvelope(JSON.stringify({ type: 'session.renamed', seq: 1, request_id: 'rename-1',
+      session_id: '20261208-120001-cd34', payload: { session_id: '20261208-120000-ab12', title: ' 新标题 ' } }))).toBeNull()
+  })
+
+  it('忽略过时会话列表响应，最新响应按 session ID 原序呈现', () => {
+    const alpha = { session_id: '20261208-120000-ab12', title: '同名', updated_at: '2026-12-08T12:00:00Z', message_count: 1 }
+    const beta = { ...alpha, session_id: '20261208-120001-cd34' }
+    const current = [alpha, beta]
+    const stale: Envelope = { type: 'session.listed', seq: 1, request_id: 'old',
+      payload: { sessions: [beta, alpha], truncated: false } }
+    const latest: Envelope = { type: 'session.listed', seq: 2, request_id: 'new',
+      payload: { sessions: [alpha, beta], truncated: false } }
+    expect(sessionRowsForLatestResponse(current, stale, 'new')).toBeNull()
+    expect(sessionRowsForLatestResponse(current, latest, 'new')?.map(row => row.session_id))
+      .toEqual([alpha.session_id, beta.session_id])
+  })
+
   it('仅在可发送且未组字时接受 Ctrl+Enter', () => {
     const key = { key: 'Enter', ctrlKey: true, isComposing: false, keyCode: 13, repeat: false }
     expect(shouldSendComposer(key, false, true)).toBe(true)
@@ -10,6 +60,15 @@ describe('工作台交互', () => {
     }
     expect(shouldSendComposer(key, true, true)).toBe(false)
     expect(shouldSendComposer(key, false, false)).toBe(false)
+  })
+
+  it('仅历史会话恢复时隐藏停止按钮，普通运行任务仍显示', () => {
+    expect(shouldShowStopButton(true, true)).toBe(false)
+    expect(shouldShowStopButton(true, false)).toBe(true)
+    expect(shouldShowStopButton(false, false)).toBe(false)
+    expect(composerPrimaryLabel(true, false, false, false)).toBe('发送')
+    expect(composerPrimaryLabel(true, true, false, false)).toBe('运行中')
+    expect(composerPrimaryLabel(true, false, false, true)).toBe('停止请求中')
   })
 
   it('同调用 ID 的不同请求和会话不互相覆盖，快照简版不覆盖实时失败', () => {
@@ -41,9 +100,29 @@ describe('工作台交互', () => {
     expect(permissionFeedbackPhase(accepted, binding, { ...event, type: 'server.error', payload: { ...event.payload, code: 'confirmation_stale' } })).toBe('accepted')
   })
 })
-import { applyAssistantFinal, applyPermissionFeedback, assistantStreamComplete, belongsToActiveRequest, canClaimPermission, createAssistantStreamBuffer, createPermissionReply, describeTurnStop, discardPendingAssistant, isChatNearBottom, limitChatHistory, MAX_DISPLAY_MESSAGES, markPendingToolsUnconfirmed, mergeSnapshotChat, parseEnvelope, permissionConnectionClosed, permissionEventMatches, PermissionDecisionGate, recordAssistantChunk, restoreToolRecords, sha256Hex, snapshotReplyMatches, submitPermissionDecision, toolFailureNotice, type PermissionBinding } from './protocol'
+import { applyAssistantFinal, applyPermissionFeedback, assistantStreamComplete, belongsToActiveRequest, canClaimPermission, createAssistantStreamBuffer, createPermissionReply, createSessionReorderMessage, createSessionTrashMessage, describeTurnStop, discardPendingAssistant, isChatNearBottom, limitChatHistory, MAX_DISPLAY_MESSAGES, markPendingToolsUnconfirmed, mergeSnapshotChat, permissionConnectionClosed, permissionEventMatches, PermissionDecisionGate, recordAssistantChunk, restoreToolRecords, sha256Hex, snapshotReplyMatches, submitPermissionDecision, toolFailureNotice, type PermissionBinding } from './protocol'
 
 describe('WebSocket 协议投影', () => {
+  it('验证侧栏排序与回收站事件的固定字段和请求身份', () => {
+    const row = { session_id: '20261208-120000-ab12', title: '短标题', deleted_at: '2026-12-08T12:00:00+00:00', message_count: 2 }
+    expect(parseEnvelope(JSON.stringify({ type: 'session.trash_listed', seq: 1, request_id: 'trash-1',
+      session_id: '20261208-120001-cd34', payload: { sessions: [row], truncated: false, total_count: 1 } }))).not.toBeNull()
+    expect(parseEnvelope(JSON.stringify({ type: 'session.trashed', seq: 2, request_id: 'move-1',
+      session_id: '20261208-120001-cd34', payload: { session_id: row.session_id, path: 'C:/private' } }))).toBeNull()
+    expect(parseEnvelope(JSON.stringify({ type: 'session.trash_listed', seq: 3, request_id: 'trash-2',
+      session_id: '20261208-120001-cd34', payload: { sessions: [], truncated: false, total_count: -1 } }))).toBeNull()
+  })
+
+  it('拖动和普通删除只生成后端允许的字段，不包含路径或额外元数据', () => {
+    expect(createSessionReorderMessage('web-session-abc-1', '20261208-120000-ab12', null)).toEqual({
+      type: 'session.reorder', request_id: 'web-session-abc-1',
+      session_id: '20261208-120000-ab12', before_session_id: null,
+    })
+    expect(createSessionTrashMessage('web-session-abc-2', '20261208-120000-ab12')).toEqual({
+      type: 'session.trash', request_id: 'web-session-abc-2', session_id: '20261208-120000-ab12',
+    })
+  })
+
   it('同一会话停止长文后继续提问，连续快照保留原请求下的片段与两轮状态', async () => {
     const q1 = '请写长文'
     const q2 = '请简短回复'
@@ -481,5 +560,28 @@ describe('WebSocket 协议投影', () => {
     expect(restoreToolRecords(records)).toHaveLength(8)
     expect(restoreToolRecords(records)[0].id).toBe('call-4')
     expect(restoreToolRecords(records).at(-1)?.id).toBe('call-11')
+  })
+
+  it('会话列表事件要求绑定请求并严格校验安全元数据', () => {
+    const valid = JSON.stringify({ type: 'session.listed', seq: 1, request_id: 'list-1', session_id: 'current',
+      payload: { sessions: [{ session_id: '20261208-123456-ab12', title: '已归档会话',
+        updated_at: '2026-12-08T12:34:56+00:00', message_count: 2 }], truncated: false } })
+    expect(parseEnvelope(valid)?.type).toBe('session.listed')
+    expect(parseEnvelope(valid.replace('"request_id":"list-1",', ''))).toBeNull()
+    expect(parseEnvelope(valid.replace('20261208-123456-ab12', '../escape'))).toBeNull()
+  })
+
+  it('恢复只接受与本次请求、目标 session 双重匹配的快照并在忙碌时禁止切换', () => {
+    const pending = { requestId: 'resume-1', targetSessionId: '20261208-123456-ab12' }
+    const target: Envelope = { type: 'session.snapshot', seq: 4, request_id: 'resume-1',
+      session_id: pending.targetSessionId, payload: { session_id: pending.targetSessionId } }
+    expect(sessionRestoreSnapshotMatches(pending, target)).toBe(true)
+    expect(sessionRestoreSnapshotMatches(pending, { ...target, request_id: 'stale' })).toBe(false)
+    expect(sessionRestoreSnapshotMatches(pending, { ...target, session_id: 'other' })).toBe(false)
+    expect(sessionRestoreSnapshotMatches(pending, { ...target, payload: { session_id: 'other' } })).toBe(false)
+    expect(canSelectSavedSession(true, false, false, false)).toBe(true)
+    expect(canSelectSavedSession(true, true, false, false)).toBe(false)
+    expect(canSelectSavedSession(true, false, true, false)).toBe(false)
+    expect(canSelectSavedSession(true, false, false, true)).toBe(false)
   })
 })
