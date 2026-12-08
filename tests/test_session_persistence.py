@@ -97,6 +97,23 @@ def test_restore_skips_bad_and_unknown_records_but_keeps_valid_messages(tmp_path
     assert restored.errors == ("session_record_invalid",)
 
 
+def test_checkpoint_restores_optional_web_message_and_request_identity(tmp_path: Path):
+    archive = _archive(tmp_path)
+    session = ChatSession(session_id="20261020-120000-ab12")
+    session.add_user_message("请求")
+    session.messages.append(ChatMessage(
+        role="assistant", content="最终回复", message_id="msg_final", request_id="request-1",
+    ))
+    session_id = archive.create(session, now=NOW, suffix_factory=lambda: "a1z9")
+    archive.checkpoint(session, now=NOW)
+
+    restored = archive.restore(session_id, now=NOW).session
+
+    assert restored is not None
+    final = restored.messages[-1]
+    assert (final.message_id, final.request_id, final.content) == ("msg_final", "request-1", "最终回复")
+
+
 @pytest.mark.parametrize(
     "messages, expected_contents",
     [

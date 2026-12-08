@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -24,10 +25,17 @@ from newcode.agent import (
     StopReason,
 )
 from newcode.agent.mode import AgentMode
+from newcode.application import (
+    ApplicationService,
+    ConversationController,
+    create_application_service,
+    create_cli_application,
+)
 from newcode.commands.builtins import CommandRuntime, create_builtin_registry
 from newcode.commands.dispatcher import CommandDispatcher
 from newcode.commands.types import CommandOutcomeKind, CommandParseKind
 from newcode.commands.ui import CLIUIControl
+from newcode.commands.ui import UIControl
 from newcode.context.manager import ContextManager
 from newcode.hooks.actions import (
     BoundedHostResolver, HookActionRunner, HookToolGateway, PinnedHttpsTransport,
@@ -36,6 +44,8 @@ from newcode.hooks.engine import HookEngine
 from newcode.hooks.loader import load_hook_rules
 from newcode.hooks.types import HookContext, HookEvent
 from newcode.config import ConfigError, load_config, resolve_api_key
+from newcode.config import DEFAULT_MAX_ITERATIONS
+from newcode.agent import AgentLoopConfig
 from newcode.mcp.adapter import MCPToolAdapter
 from newcode.mcp.config import load_mcp_config
 from newcode.mcp.manager import MCPManager
@@ -148,94 +158,93 @@ def main(argv: list[str] | None = None) -> int:
         default=str(DEFAULT_CONFIG_PATH),
         help="配置文件路径，默认 config.yaml",
     )
+    parser.add_argument("--web", action="store_true", help="启动仅监听本机的网页控制入口")
+    parser.add_argument("--web-port", type=int, default=8765, help="网页入口端口（默认 8765）")
+    parser.add_argument("--web-dev", action="store_true", help="仅允许固定 Vite 开发 Origin（127.0.0.1:5173）")
     args = parser.parse_args(argv)
 
-    mcp_runtime = None
-    mcp_manager = None
-    memory_service = None
+    application: ApplicationService | None = None
     memory_cleanup_state = {"attempted": False}
-    mcp_status_summary = "MCP 状态未提供。"
-    subagent_provider_factory = None
     try:
         try:
-            config = load_config(Path(args.config))
-            api_key = resolve_api_key(config.api_key_env)
-            provider = DeepSeekProvider(config=config, api_key=api_key)
-            registry = create_default_registry()
-            tool_context = ToolContext(
-                workspace_root=Path(config.workspace_root),
-                default_timeout_seconds=config.tool_timeout_seconds,
-                command_timeout_seconds=config.command_timeout_seconds,
-                sensitive_values=(api_key,),
+            application = create_cli_application(
+                Path(args.config),
+                memory_generator=lambda provider, request: _generate_memory(provider, request),
+                child_provider_factory=lambda config, api_key: _CLIProviderFactory(config, api_key),
+                factories={
+                    "load_config": load_config,
+                    "resolve_api_key": resolve_api_key,
+                    "provider": DeepSeekProvider,
+                    "registry": create_default_registry,
+                    "tool_context": ToolContext,
+                    "permission_rules": load_permission_rules,
+                    "mcp_config": load_mcp_config,
+                    "mcp_runtime": MCPRuntime,
+                    "mcp_manager": MCPManager,
+                    "schema_validator": validate_input_schema,
+                    "mcp_adapter": MCPToolAdapter,
+                    "session_archive": SessionArchive,
+                    "memory_store": MemoryStore,
+                    "memory_service": MemoryService,
+                    "team_config": load_team_config,
+                    "coordinator": CoordinatorPolicy.from_config,
+                    "session": ChatSession,
+                },
             )
-            permission_rules = load_permission_rules(tool_context.workspace_root)
-            mcp_config = load_mcp_config(tool_context.workspace_root)
-            mcp_runtime = MCPRuntime()
-            mcp_manager = MCPManager(mcp_config.servers.values(), runtime=mcp_runtime)
-            for name, error in mcp_config.errors.items():
-                print(f"MCP server unavailable ({name}): {error.code}", file=sys.stderr)
-            team_settings = load_team_config(tool_context.workspace_root).config
-            coordinator = CoordinatorPolicy.from_config(team_settings, os.environ)
-            discovered_servers = {} if coordinator.enabled else mcp_manager.discover_all()
-            for name, descriptors in discovered_servers.items():
-                config_entry = mcp_config.servers[name]
-                for descriptor in descriptors:
-                    try:
-                        validate_input_schema(descriptor.input_schema)
-                        adapter = MCPToolAdapter(mcp_manager, config_entry, descriptor)
-                        registry.register(adapter, read_only=False, do_visible=True)
-                    except (MCPToolSchemaError, ValueError):
-                        print(f"MCP tool unavailable ({name}): mcp_tool_schema_invalid", file=sys.stderr)
-            discovered_tools = sum(len(descriptors) for descriptors in discovered_servers.values())
-            mcp_status_summary = f"MCP 已配置 {len(mcp_config.servers)} 个服务，已发现 {discovered_tools} 个工具。"
-            # MCP discovery 已结束；child factory 仅声明当前配置模型，并为每个 child
-            # 独立创建有界超时的 SDK client。
-            subagent_provider_factory = _CLIProviderFactory(config, api_key)
         except ConfigError as exc:
             print(f"配置错误：{exc}", file=sys.stderr)
             return 1
         except Exception:
             print("启动失败：startup_failed", file=sys.stderr)
             return 1
-
-        session_archive = SessionArchive(
-            tool_context.workspace_root,
-            sensitive_values=tool_context.sensitive_values,
-        )
-        memory_service = MemoryService(
-            MemoryStore(
-                tool_context.workspace_root,
-                sensitive_values=tool_context.sensitive_values,
-            ),
-            lambda request: _generate_memory(provider, request),
-            sensitive_values=tool_context.sensitive_values,
-        )
+        for message in application.components["startup_diagnostics"]:
+            print(message, file=sys.stderr)
+        if args.web:
+            if isinstance(args.web_port, bool) or not 1024 <= args.web_port <= 65535:
+                print("网页启动失败：web_start_failed", file=sys.stderr)
+                return 1
+            try:
+                return _serve_web(application, args.web_port, dev_mode=args.web_dev)
+            except Exception:
+                print("网页启动失败：web_start_failed", file=sys.stderr)
+                return 1
+        application.components["memory_cleanup_state"] = memory_cleanup_state
         return run_conversation(
-            provider=provider,
-            session=ChatSession(),
-            registry=registry,
-            tool_context=tool_context,
-            permission_mode=config.permission_mode,
-            permission_rules=permission_rules,
-            session_archive=session_archive,
-            memory_service=memory_service,
-            mcp_status_summary=mcp_status_summary,
+            provider=application.components["provider"],
+            session=application.components["session"],
+            registry=application.components["registry"],
+            tool_context=application.components["tool_context"],
+            permission_mode=application.components["config"].permission_mode,
+            permission_rules=application.components["permission_rules"],
+            session_archive=application.components["session_archive"],
+            memory_service=application.components["memory_service"],
+            mcp_status_summary=application.components["mcp_status_summary"],
             memory_cleanup_state=memory_cleanup_state,
-            subagent_provider_factory=subagent_provider_factory,
+            subagent_provider_factory=application.components["subagent_provider_factory"],
+            application_service=application,
         )
     finally:
-        if memory_service is not None and not memory_cleanup_state["attempted"]:
-            _safe_memory_shutdown(memory_service)
-        if mcp_manager is not None:
-            try:
-                mcp_manager.shutdown()
-            except Exception:
-                pass
-        if mcp_runtime is not None:
-            try:
-                mcp_runtime.shutdown()
-            except Exception:
-                pass
+        if application is not None and not application.components.get("web_deferred_cleanup"):
+            application.close()
+
+
+def _serve_web(application: ApplicationService, port: int, *, dev_mode: bool = False) -> int:
+    """启动 loopback-only ASGI 服务；地址和 token 只显示在启动终端。"""
+
+    import uvicorn
+    from newcode.web.app import create_web_app
+
+    web_app = create_web_app(
+        application,
+        port=port,
+        dev_origin="http://127.0.0.1:5173" if dev_mode else None,
+    )
+    host = "127.0.0.1"
+    print(f"NewCode 网页地址：http://{host}:{port}", file=sys.stderr)
+    print(f"NewCode 网页访问令牌：{web_app.state.access_token}", file=sys.stderr)
+    print("请打开网页并输入令牌连接。", file=sys.stderr)
+    uvicorn.run(web_app, host=host, port=port, log_level="warning", ws_max_size=64 * 1024)
+    return 0
 
 
 def run_conversation(
@@ -260,7 +269,53 @@ def run_conversation(
     agent_user_home: Path | None = None,
     worktree_manager: WorktreeManager | None = None,
     team_attachment: TeamAttachment | None = None,
+    application_service: ApplicationService | None = None,
+    ui_control: UIControl | None = None,
+    agent_event_sink: Callable[[object], None] | None = None,
+    cancel_flag_provider: Callable[[], object | None] | None = None,
+    permission_manager_provider: Callable[[], PermissionManager | None] | None = None,
 ) -> int:
+    application = application_service or create_application_service(
+        provider=provider,
+        session=session,
+        registry=registry,
+        tool_context=tool_context,
+        session_archive=session_archive,
+        memory_service=memory_service,
+    )
+    application.components.update({
+        "provider": provider,
+        "session": session,
+        "registry": registry,
+        "tool_context": tool_context,
+        "session_archive": session_archive,
+        "memory_service": memory_service,
+    })
+    if memory_service is not None and not application.owns_resource("memory"):
+        application.register_cleanup(
+            "memory",
+            lambda: _close_memory_owner(memory_service, memory_cleanup_state),
+            order=40,
+        )
+
+    context_resource_names: dict[int, str] = {}
+
+    def own_context(manager: ContextManager) -> str:
+        application.components["context_manager"] = manager
+        key = context_resource_names.get(id(manager))
+        if key is None:
+            key = f"context:{id(manager)}"
+            context_resource_names[id(manager)] = key
+            application.register_cleanup(
+                key, lambda manager=manager: _safe_context_cleanup(manager), order=50
+            )
+        return key
+
+    def close_context(manager: ContextManager | None) -> None:
+        if manager is not None:
+            key = own_context(manager)
+            application.close_resource(key)
+
     hook_actions: HookActionRunner | None = None
     hook_engine: HookEngine | None = None
     integration_barrier = IntegrationBarrier()
@@ -283,6 +338,8 @@ def run_conversation(
             confirmer=permission_confirmer
             or CliPermissionConfirmer(input_func=input_func, output=output),
         )
+        base_permission_manager = permission_manager
+        application.components["active_permission_manager"] = permission_manager
         if session_archive is not None:
             _safe_cleanup_stale(session_archive, session.session_id)
             if session.session_id is None:
@@ -292,6 +349,7 @@ def run_conversation(
             tool_context.workspace_root,
             tool_context.sensitive_values,
         )
+        own_context(context_manager)
         mode = AgentMode.DO
         loop: AgentLoop | None = None
         command_registry = create_builtin_registry(include_team=True)
@@ -317,9 +375,22 @@ def run_conversation(
                 if "runner" in runner_holder
                 else WorkerResult(error_code="subagent_provider_error"))
             )
+            application.components["subagent_manager"] = subagent_manager
+            application.register_cleanup(
+                "subagents",
+                lambda: _safe_subagent_shutdown(
+                    subagent_manager, subagent_scope, subagent_task_ids, session
+                ),
+                order=10,
+            )
             if worktree_manager is None:
                 try:
                     worktree_hooks_temp = tempfile.TemporaryDirectory(prefix="newcode-manager-hooks-")
+                    application.register_cleanup(
+                        "worktree_hooks_temp",
+                        lambda: worktree_hooks_temp.cleanup() if worktree_hooks_temp is not None else None,
+                        order=20,
+                    )
                     hooks_path = Path(worktree_hooks_temp.name).resolve(strict=True)
                     workspace_root = tool_context.workspace_root.resolve(strict=True)
                     try:
@@ -341,7 +412,7 @@ def run_conversation(
                     )
                 except Exception:
                     if worktree_hooks_temp is not None:
-                        worktree_hooks_temp.cleanup()
+                        application.close_resource("worktree_hooks_temp")
                         worktree_hooks_temp = None
                     worktree_manager = None
                     print("Worktree 初始化跳过：worktree_manager_unavailable", file=error_output)
@@ -375,6 +446,12 @@ def run_conversation(
             # Coordinator 不创建普通 SubAgentManager，但团队仍复用同一受控 Worktree 能力。
             try:
                 worktree_hooks_temp = tempfile.TemporaryDirectory(prefix="newcode-team-hooks-")
+                if not application.owns_resource("worktree_hooks_temp"):
+                    application.register_cleanup(
+                        "worktree_hooks_temp",
+                        lambda: worktree_hooks_temp.cleanup() if worktree_hooks_temp is not None else None,
+                        order=20,
+                    )
                 hooks_path = Path(worktree_hooks_temp.name).resolve(strict=True)
                 if hooks_path.is_relative_to(tool_context.workspace_root) or tool_context.workspace_root.is_relative_to(hooks_path):
                     raise TeamError("team_path_invalid")
@@ -433,13 +510,25 @@ def run_conversation(
             result = team_attachment.command(arguments)
             registry = registry_without_team_tools(registry)
             register_team_tools(registry, team_attachment)
+            application.components["registry"] = registry
             loop = None
             return json.dumps(result, ensure_ascii=False)
         command_dispatcher = SkillCommandDispatcher(
             CommandDispatcher(command_registry),
             SkillCommandOverlay(command_registry, skill_state),
         )
-        command_ui = CLIUIControl(output=output, error_output=error_output)
+        controller = ConversationController(command_dispatcher)
+        application.components.update({
+            "permission_manager": permission_manager,
+            "context_manager": context_manager,
+            "command_dispatcher": command_dispatcher,
+            "conversation_controller": controller,
+            "skill_state": skill_state,
+            "hook_engine": hook_engine,
+            "subagent_manager": subagent_manager,
+        })
+        command_ui = ui_control or CLIUIControl(output=output, error_output=error_output)
+        application.components.setdefault("session_generation", 0)
         try:
             hook_config = None if coordinator.enabled else load_hook_rules(tool_context.workspace_root)
             for diagnostic in hook_config.diagnostics if hook_config is not None else ():
@@ -449,7 +538,8 @@ def run_conversation(
                 transport = PinnedHttpsTransport() if http_enabled else None
                 integration_barrier.http_transport = transport
                 gateway = HookToolGateway(permission_manager, registry, tool_context,
-                    tool_visible=lambda name: name in visible_tool_names(mode, registry, skill_state))
+                    tool_visible=lambda name: name in visible_tool_names(mode, registry, skill_state),
+                    permission_manager_provider=lambda: application.components.get("active_permission_manager", permission_manager))
                 hook_actions = HookActionRunner(
                     network=hook_config.network,
                     resolver=BoundedHostResolver() if http_enabled else None,
@@ -457,34 +547,39 @@ def run_conversation(
                     shell_gateway=SimpleNamespace(run_shell=integration_barrier.wrap(gateway.run_shell)),
                     sensitive_values=tool_context.sensitive_values,
                 )
+                application.register_cleanup(
+                    "hook_actions", lambda: _safe_hook_shutdown(hook_actions), order=30
+                )
                 hook_engine = HookEngine(
                     hook_config.rules,
                     action_sink=hook_actions.submit,
                     on_session_reset=hook_actions.reset_session,
                 )
         except Exception:
-            _safe_hook_shutdown(hook_actions)
+            application.close_resource("hook_actions")
             hook_actions = None
             hook_engine = None
             print("Hook 配置跳过：hook_config_invalid", file=error_output)
+        if not application.owns_resource("hook_actions"):
+            application.register_cleanup(
+                "hook_actions", lambda: _safe_hook_shutdown(hook_actions), order=30
+            )
+        application.components.update({
+            "hook_engine": hook_engine,
+            "hook_actions": hook_actions,
+            "permission_manager": permission_manager,
+            "context_manager": context_manager,
+        })
     except BaseException:
         _safe_team_detach(team_attachment)
-        _safe_subagent_shutdown(subagent_manager, subagent_scope)
-        if worktree_hooks_temp is not None:
-            try:
-                worktree_hooks_temp.cleanup()
-            except Exception:
-                pass
-        _safe_hook_shutdown(hook_actions)
-        _safe_memory_shutdown(memory_service)
-        if memory_cleanup_state is not None:
+        application.close_through(order=50)
+        if memory_cleanup_state is not None and application.is_closed("memory"):
             memory_cleanup_state["attempted"] = True
-        if context_manager is not None:
-            _safe_context_cleanup(context_manager)
         raise
 
     system_open = False
     session_open = False
+    request_sequence = 0
     try:
       print("NewCode 已启动。输入问题开始对话，输入 /exit 退出。", file=output)
       _safe_emit_cli_hook(hook_engine, HookEvent.SYSTEM_START, session, mode, tool_context)
@@ -502,39 +597,41 @@ def run_conversation(
             return 0
 
         text = user_input.strip()
+        # Webhook 等非交互入口可为当前请求提供独立 Permission 状态；
+        # CLI 和普通网页请求仍使用共享会话的原始 manager。
+        selected_permission_manager = permission_manager_provider() if permission_manager_provider is not None else None
+        permission_manager = selected_permission_manager or base_permission_manager
+        application.components["active_permission_manager"] = permission_manager
         if not text:
             continue
         if text in EXIT_COMMANDS:
             print("已结束对话。", file=output)
             return 0
-        parsed = command_dispatcher.dispatch_input(user_input, command_ui)
-        if parsed.kind is CommandParseKind.EMPTY:
+        submission = controller.submit(
+            user_input,
+            runtime=lambda: _command_runtime(
+                command_registry,
+                context_manager,
+                session,
+                mode,
+                session_archive,
+                memory_service,
+                permission_manager,
+                mcp_status_summary,
+                provider,
+                team_command,
+            ),
+            ui=command_ui,
+        )
+        outcome = submission.outcome
+        if outcome.kind is CommandOutcomeKind.HANDLED:
             continue
-        if parsed.kind is CommandParseKind.UNKNOWN:
-            continue
-        if parsed.kind is CommandParseKind.COMMAND:
-            if parsed.command is None:
-                continue
-            outcome = command_dispatcher.execute(
-                parsed.command,
-                _command_runtime(
-                    command_registry,
-                    context_manager,
-                    session,
-                    mode,
-                    session_archive,
-                    memory_service,
-                    permission_manager,
-                    mcp_status_summary,
-                    provider,
-                    team_command,
-                ),
-                command_ui,
-            )
+        if submission.parse_kind is CommandParseKind.COMMAND:
             if outcome.kind is CommandOutcomeKind.HANDLED:
                 continue
             if outcome.kind is CommandOutcomeKind.MODE_CHANGE:
                 mode = AgentMode(outcome.mode or AgentMode.DO.value)
+                application.components["mode"] = mode
                 if team_settings.enabled:
                     team_attachment.publish(visible_tool_names(mode, registry, skill_state), mode)
                 command_ui.set_mode(mode.value)
@@ -551,7 +648,12 @@ def run_conversation(
                     context_manager,
                     session_archive,
                     tool_context,
+                    cleanup_context=close_context,
                 )
+                own_context(context_manager)
+                application.components.update({"session": session, "registry": registry})
+                application.components["session_generation"] = int(application.components.get("session_generation", 0)) + 1
+                _reset_web_permission_scope(application, permission_manager)
                 subagent_scope = _open_subagent_scope(subagent_manager, session)
                 subagent_task_ids = set()
                 registry = _registry_without_agent_tool(registry)
@@ -581,7 +683,7 @@ def run_conversation(
                 _remember_subagent_task_ids(session, subagent_task_ids)
                 _close_subagent_scope(subagent_manager, subagent_scope, subagent_task_ids)
                 _safe_checkpoint(session_archive, session)
-                _safe_context_cleanup(context_manager)
+                close_context(context_manager)
                 session = restored.session
                 subagent_scope = _open_subagent_scope(subagent_manager, session)
                 subagent_task_ids = set()
@@ -591,6 +693,10 @@ def run_conversation(
                     tool_context.workspace_root,
                     tool_context.sensitive_values,
                 )
+                own_context(context_manager)
+                application.components.update({"session": session, "registry": registry})
+                application.components["session_generation"] = int(application.components.get("session_generation", 0)) + 1
+                _reset_web_permission_scope(application, permission_manager)
                 skill_state.reset_for_resume()
                 loop = None
                 if hook_engine is not None:
@@ -659,20 +765,34 @@ def run_conversation(
                 subagent_scope=subagent_scope,
                 agent_catalog=agent_catalog,
                 team_runtime=team_attachment if team_settings.enabled else None,
+                config=AgentLoopConfig(max_iterations=_main_max_iterations(application)),
             )
+            application.components["agent_loop"] = loop
+        else:
+            # AgentLoop 可跨普通网页/CLI turn 复用，但 Permission 状态按请求选择。
+            loop.permission_manager = permission_manager
 
         try:
-            natural = _consume_agent_events(
-                loop.run(text, mode=mode),
+            request_sequence += 1
+            diagnostic_request_id = f"cli:{session.session_id or 'session'}:{request_sequence}"
+            _consume_agent_events(
+                controller.run_agent_input(
+                    loop, text, mode=mode,
+                    cancel_flag=cancel_flag_provider() if cancel_flag_provider is not None else None,
+                ),
                 output=output,
                 error_output=error_output,
                 tracked_session=session,
                 tracked_subagent_task_ids=subagent_task_ids,
+                event_sink=agent_event_sink,
+                diagnostic_request_id=diagnostic_request_id,
             )
-            if natural:
-                _safe_checkpoint(session_archive, session)
+            # AgentLoop 已同步返回，executor 不再运行；自然完成与停止都及时存档。
+            _safe_checkpoint(session_archive, session)
         except KeyboardInterrupt:
             print("\n已中断当前任务。", file=output)
+            # 中断从同步执行栈返回后再保存，不与仍在执行的 executor 并发。
+            _safe_checkpoint(session_archive, session)
         finally:
             _remember_subagent_task_ids(session, subagent_task_ids)
         print("", file=output)
@@ -688,17 +808,16 @@ def run_conversation(
         _safe_cleanup_stale(session_archive, session.session_id)
         if system_open:
             _safe_emit_cli_hook(hook_engine, HookEvent.SYSTEM_END, session, mode, tool_context)
-        _safe_subagent_shutdown(subagent_manager, subagent_scope, subagent_task_ids, session)
-        if worktree_hooks_temp is not None:
-            try:
-                worktree_hooks_temp.cleanup()
-            except Exception:
-                pass
-        _safe_hook_shutdown(hook_actions)
-        _safe_memory_shutdown(memory_service)
-        if memory_cleanup_state is not None:
+        application.close_through(order=50)
+        if memory_cleanup_state is not None and application.is_closed("memory"):
             memory_cleanup_state["attempted"] = True
-        _safe_context_cleanup(context_manager)
+
+
+def _reset_web_permission_scope(application: ApplicationService, permission_manager: PermissionManager) -> None:
+    """Web 的 session allow 不跨 /clear 或 /resume；CLI 原有语义保持不变。"""
+
+    if application.components.get("web_reset_permission_scope_on_switch") is True:
+        permission_manager.reset_session_grants()
 
 
 def _command_runtime(
@@ -785,11 +904,13 @@ def _clear_session(
     context_manager: ContextManager,
     archive: SessionArchive | None,
     tool_context: ToolContext,
+    *,
+    cleanup_context: Callable[[ContextManager], None] | None = None,
 ) -> tuple[ChatSession, ContextManager]:
     """保存旧会话并清理其 artifact 后创建独立的新受控会话。"""
 
     _safe_checkpoint(archive, session)
-    _safe_context_cleanup(context_manager)
+    (cleanup_context or _safe_context_cleanup)(context_manager)
     replacement = ChatSession()
     if archive is not None:
         _safe_create_session(archive, replacement)
@@ -844,10 +965,15 @@ def _consume_agent_events(
     error_output: TextIO,
     tracked_session: ChatSession | None = None,
     tracked_subagent_task_ids: set[str] | None = None,
+    event_sink: Callable[[object], None] | None = None,
+    diagnostic_request_id: str | None = None,
 ) -> bool:
     printed_text = False
     natural = False
+    tool_states: dict[str, tuple[str, str]] = {}
     for event in events:
+        if event_sink is not None:
+            event_sink(event)
         if (
             tracked_session is not None
             and tracked_subagent_task_ids is not None
@@ -855,35 +981,72 @@ def _consume_agent_events(
         ):
             _remember_subagent_task_ids(tracked_session, tracked_subagent_task_ids)
         if isinstance(event, AgentTextDelta):
+            if event_sink is not None:
+                continue
             printed_text = True
             print(event.text, end="", file=output, flush=True)
             continue
 
         if isinstance(event, AgentToolCallStarted):
+            tool_states[event.tool_call.id] = (event.tool_call.name, "未知：等待结果")
+            if event_sink is not None:
+                continue
             print(
-                f"\n[工具] {event.tool_call.name}",
+                f"\n[工具][请求 {diagnostic_request_id or '未知'}]"
+                f"[迭代 {event.iteration if event.iteration is not None else '?'}]"
+                f"[调用 {_safe_diagnostic_id(event.tool_call.id)}] {_safe_diagnostic_name(event.tool_call.name)}",
                 file=output,
                 flush=True,
             )
             continue
 
+        if isinstance(event, AgentToolResult):
+            tool_states[event.tool_call.id] = (event.tool_call.name, "成功")
+            continue
+
         if isinstance(event, AgentToolError):
+            if event.tool_call is not None:
+                tool_states[event.tool_call.id] = (event.tool_call.name, f"失败({event.code})")
+            if event_sink is not None:
+                continue
+            matched_rule = event.details.get("matched_rule")
+            rule_suffix = (
+                f"，规则 {matched_rule}"
+                if isinstance(matched_rule, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", matched_rule)
+                else ""
+            )
             print(
-                f"\n[工具错误] {event.code}: {event.message}",
+                f"\n[工具错误][请求 {diagnostic_request_id or '未知'}]"
+                f"[迭代 {event.iteration if event.iteration is not None else '?'}]"
+                f"[调用 {_safe_diagnostic_id(event.tool_call.id) if event.tool_call else '未知'}] "
+                f"{_safe_diagnostic_code(event.code)}{rule_suffix}",
                 file=output,
                 flush=True,
             )
             continue
 
         if isinstance(event, AgentStopped):
+            if event_sink is not None:
+                continue
             if event.reason is StopReason.PROVIDER_ERROR:
-                print(f"模型错误：{event.message}", file=error_output)
+                print(f"模型请求停止 [{_safe_stop_reason(event)}]。", file=error_output)
             else:
-                print(f"\n已停止：{event.message}", file=output, flush=True)
+                iteration = event.iteration if event.iteration is not None else "?"
+                maximum = event.max_iterations if event.max_iterations is not None else "?"
+                suffix = "；本轮未完成，不会额外调用模型生成总结。" if event.reason is StopReason.MAX_ITERATIONS else "。"
+                print(
+                    f"\n已停止 [请求 {diagnostic_request_id or '未知'}] "
+                    f"[迭代 {iteration}/{maximum}] [{_safe_stop_reason(event)}]{suffix}",
+                    file=output,
+                    flush=True,
+                )
+                _print_tool_execution_summary(tool_states, output)
             continue
 
         if isinstance(event, AgentFinalAnswer):
             natural = True
+            if event_sink is not None:
+                continue
             if event.content and not printed_text:
                 print(event.content, end="", file=output, flush=True)
             continue
@@ -906,7 +1069,46 @@ def _safe_checkpoint(archive: SessionArchive | None, session: ChatSession) -> No
     try:
         archive.checkpoint(session)
     except Exception:
+        import logging
+
+        logging.getLogger(__name__).warning("session_checkpoint_failed")
         return
+
+
+def _main_max_iterations(application: ApplicationService) -> int:
+    """CLI 与 Web 共用 AppConfig；其他独立 Agent runner 保持各自预算。"""
+
+    config = application.components.get("config")
+    value = getattr(config, "max_iterations", DEFAULT_MAX_ITERATIONS)
+    return AgentLoopConfig(max_iterations=value).max_iterations
+
+
+def _safe_stop_reason(event: AgentStopped) -> str:
+    reason = getattr(event.reason, "value", str(event.reason))
+    return reason if re.fullmatch(r"[a-z0-9_]{1,64}", reason) else "unknown_stop_reason"
+
+
+def _safe_diagnostic_id(value: str) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) else "unknown_tool_call"
+
+
+def _safe_diagnostic_name(value: str) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) else "tool"
+
+
+def _safe_diagnostic_code(value: str) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9_-]{1,64}", value) else "tool_error"
+
+
+def _print_tool_execution_summary(states: dict[str, tuple[str, str]], output: TextIO) -> None:
+    if not states:
+        print("工具执行摘要：本轮没有已知工具调用。", file=output, flush=True)
+        return
+    rows = list(states.items())[-8:]
+    summary = "; ".join(f"{_safe_diagnostic_name(name)}={status}" for _, (name, status) in rows)
+    if len(states) > len(rows):
+        summary = f"另有 {len(states) - len(rows)} 项更早结果未显示；" + summary
+    print(f"工具执行摘要（最多 8 项）：{summary}", file=output, flush=True)
 
 
 def _safe_cleanup_stale(archive: SessionArchive | None, active_session_id: str | None) -> None:
@@ -1042,6 +1244,15 @@ def _safe_memory_shutdown(memory_service: MemoryService | None) -> None:
         memory_service.shutdown()
     except Exception:
         return
+
+
+def _close_memory_owner(
+    memory_service: MemoryService | None,
+    cleanup_state: dict[str, bool] | None,
+) -> None:
+    _safe_memory_shutdown(memory_service)
+    if cleanup_state is not None:
+        cleanup_state["attempted"] = True
 
 
 def _safe_emit_cli_hook(

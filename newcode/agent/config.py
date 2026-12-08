@@ -19,3 +19,8 @@ class StopReason(Enum):
     DISALLOWED_TOOL_CALL = "disallowed_tool_call"
     PROVIDER_ERROR = "provider_error"
     TOOL_ERROR_LIMIT = "tool_error_limit"
+    PROVIDER_OUTPUT_TRUNCATED = "provider_output_truncated"
+    PROVIDER_CONTENT_FILTERED = "provider_content_filtered"
+    PROVIDER_FINISH_REASON_UNSUPPORTED = "provider_finish_reason_unsupported"
+    EMPTY_RESPONSE = "empty_response"
+    INTERNAL_ERROR = "internal_error"

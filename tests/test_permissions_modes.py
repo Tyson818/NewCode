@@ -71,10 +71,14 @@ def test_risk_assessment_marks_write_tools_medium(tmp_path, tool_name):
     ) is RiskLevel.MEDIUM
 
 
-def test_risk_assessment_marks_safe_query_commands_low(tmp_path):
+@pytest.mark.parametrize(
+    "command",
+    ["git status", "dir", "pwd", "echo ready", "Get-ChildItem"],
+)
+def test_shell_query_prefixes_are_not_classified_as_low_risk(tmp_path, command):
     assert assess_request_risk(
-        request_for(tmp_path, "run_command", {"command": "git status"}, PermissionMode.DEFAULT)
-    ) is RiskLevel.LOW
+        request_for(tmp_path, "run_command", {"command": command}, PermissionMode.DEFAULT)
+    ) is RiskLevel.MEDIUM
 
 
 def test_risk_assessment_marks_general_commands_medium(tmp_path):
@@ -83,9 +87,10 @@ def test_risk_assessment_marks_general_commands_medium(tmp_path):
     ) is RiskLevel.MEDIUM
 
 
-def test_risk_assessment_marks_high_risk_commands_high(tmp_path):
+@pytest.mark.parametrize("command", ["rm -rf build", "git status; rm -rf build"])
+def test_risk_assessment_marks_high_risk_commands_high(tmp_path, command):
     assert assess_request_risk(
-        request_for(tmp_path, "run_command", {"command": "rm -rf build"}, PermissionMode.DEFAULT)
+        request_for(tmp_path, "run_command", {"command": command}, PermissionMode.DEFAULT)
     ) is RiskLevel.HIGH
 
 

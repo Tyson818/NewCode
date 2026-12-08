@@ -64,6 +64,12 @@ def build_permission_request(
         normalized_args=normalized_args,
         workspace_root=workspace_root,
         mode=mode,
+        tool_call_id=(
+            tool_call_id
+            if isinstance((tool_call_id := getattr(tool_call, "id", None)), str)
+            and 0 < len(tool_call_id) <= 128
+            else None
+        ),
     )
 
 

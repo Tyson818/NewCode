@@ -313,6 +313,10 @@ def _message_record(message: ChatMessage, sensitive_values: tuple[str, ...]) -> 
         "content": _redact_message_content(message, sensitive_values),
         "tool_call_id": message.tool_call_id,
     }
+    if message.message_id is not None:
+        payload["message_id"] = message.message_id
+    if message.request_id is not None:
+        payload["request_id"] = message.request_id
     if message.tool_calls:
         payload["tool_calls"] = [
             {
@@ -397,12 +401,20 @@ def _parse_message_record(line: str) -> ChatMessage | None:
         return None
     if tool_call_id is not None and not isinstance(tool_call_id, str):
         return None
+    message_id = message.get("message_id")
+    request_id = message.get("request_id")
+    if any(value is not None and (not isinstance(value, str) or not 1 <= len(value) <= 128)
+           for value in (message_id, request_id)):
+        return None
     raw_calls = message.get("tool_calls")
     calls = None if raw_calls is None else _parse_tool_calls(raw_calls)
     if raw_calls is not None and calls is None:
         return None
     try:
-        return ChatMessage(role=role, content=content, tool_calls=calls, tool_call_id=tool_call_id)
+        return ChatMessage(
+            role=role, content=content, tool_calls=calls, tool_call_id=tool_call_id,
+            message_id=message_id, request_id=request_id,
+        )
     except (TypeError, ValueError):
         return None
 

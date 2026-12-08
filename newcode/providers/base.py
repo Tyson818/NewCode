@@ -25,7 +25,14 @@ class ToolCallEvent:
     tool_calls: list[ToolCall]
 
 
-ProviderEvent = TextDelta | ToolCallEvent
+@dataclass(frozen=True)
+class FinishReasonEvent:
+    """Provider 给出的结束原因；由 AgentLoop 决定是否正常完成。"""
+
+    finish_reason: str
+
+
+ProviderEvent = TextDelta | ToolCallEvent | FinishReasonEvent
 
 
 class ChatProvider(Protocol):

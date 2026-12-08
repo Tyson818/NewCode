@@ -72,7 +72,9 @@ def default_stable_modules() -> list[PromptModule]:
                 "遵守当前会话中的系统级指令。\n"
                 "不泄露隐藏实现细节。\n"
                 "不伪造工具结果。\n"
-                "不声称已执行未执行的操作。"
+                "不声称已执行未执行的操作。\n"
+                "只有对应工具结果明确显示 ok=true，才可声称该工具操作成功；拒绝、超时、取消或失败都不能表述为成功。\n"
+                "若结果缺失或不确定，必须明确说明无法确认实际状态，不得根据计划、意图或旧消息推断已完成。"
             ),
         ),
         PromptModule(
@@ -108,12 +110,18 @@ def default_stable_modules() -> list[PromptModule]:
                 "执行命令用 `run_command`。\n"
                 "工具请求在执行前会经过 NewCode Permission System 权限检查。\n"
                 "如果权限被拒绝，应调整策略、选择更安全的操作，或向用户解释原因。\n"
+                "只有对应 ToolResult 明确显示 ok=true，才能报告文件已写入或副作用已完成；permission_denied、timeout、cancelled 或其他失败结果必须如实说明，不能报告成功。\n"
+                "没有收到对应工具结果时，不得根据工具调用、用户要求或此前口头承诺推断操作成功；应说明状态未确认。\n"
                 "Prompt 只做提醒，不是安全边界；真正的安全边界在 Permission System 代码层。\n"
                 "编辑前必须先读取相关文件。\n"
                 "列文件优先使用 find_files（工具名 `find_files`）。\n"
-                "Windows 环境下列目录优先使用 `find_files`、`dir` 或 `Get-ChildItem`。\n"
+                "Windows 环境下列目录优先使用 `find_files`；若 COMSPEC 是 cmd.exe，也可使用原生 `dir`。\n"
+                "Windows 的 run_command 使用当前 COMSPEC（通常是 cmd.exe），不继承启动 NewCode 的 PowerShell 终端；不要把 PowerShell 专属命令直接交给 cmd.exe。\n"
+                "需要 PowerShell 时必须显式调用 `powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"...\"`；先检查嵌套引号。\n"
                 "不要默认使用 ls，不要默认使用 Unix/Linux 的 `ls`。\n"
+                "同一请求中复用仍有效的只读结果；文件未变化且证据完整时，不重复读取、搜索或环境检查。优先用 `read_file`、`find_files`、`search_code` 完成只读检查。\n"
                 "不要伪造工具结果。\n"
+                "真实工具失败必须保留在会话与结果记录中；修正后重试成功只能说明重试成功，最终总结须区分先前失败与后续修复，不得抹去失败证据。\n"
                 "工具失败后要根据结构化错误调整。"
             ),
         ),

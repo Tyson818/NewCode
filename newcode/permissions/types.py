@@ -52,6 +52,8 @@ class PermissionRequest:
     normalized_args: JsonObject
     workspace_root: Path
     mode: PermissionMode
+    # 来自模型 ToolCall.id 的可信执行上下文，绝不能从工具参数或 UI 输入取值。
+    tool_call_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "workspace_root", Path(self.workspace_root))

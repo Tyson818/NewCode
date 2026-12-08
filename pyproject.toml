@@ -11,6 +11,9 @@ dependencies = [
     "openai>=1.0.0",
     "PyYAML>=6.0",
     "mcp==2.2.0",
+    "fastapi>=0.115.0,<1.0.0",
+    "uvicorn>=0.30.0,<1.0.0",
+    "wsproto>=1.2.0,<2.0.0",
 ]
 
 [project.optional-dependencies]
@@ -23,6 +26,10 @@ newcode = "newcode.cli:main"
 
 [tool.setuptools.package-data]
 newcode = ["resources/skills/*/SKILL.md"]
+
+[tool.setuptools.packages.find]
+include = ["newcode*"]
+exclude = ["manual_test*", "resources*", "tests*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

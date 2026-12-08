@@ -6,6 +6,7 @@ from newcode.config import (
     DEFAULT_API_KEY_ENV,
     DEFAULT_BASE_URL,
     DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    DEFAULT_MAX_ITERATIONS,
     DEFAULT_TOOL_TIMEOUT_SECONDS,
     AppConfig,
     ConfigError,
@@ -41,6 +42,7 @@ def test_load_config_reads_valid_yaml(tmp_path):
         workspace_root=".",
         tool_timeout_seconds=10.0,
         command_timeout_seconds=20.0,
+        max_iterations=DEFAULT_MAX_ITERATIONS,
     )
 
 
@@ -54,6 +56,28 @@ def test_load_config_applies_defaults(tmp_path):
     assert config.workspace_root == "."
     assert config.tool_timeout_seconds == DEFAULT_TOOL_TIMEOUT_SECONDS
     assert config.command_timeout_seconds == DEFAULT_COMMAND_TIMEOUT_SECONDS
+    assert config.max_iterations == 24
+
+
+@pytest.mark.parametrize("value", [1, 8, 24, 64])
+def test_load_config_accepts_bounded_integer_max_iterations(tmp_path, value):
+    config_path = write_config(tmp_path / "config.yaml", f"model: deepseek-chat\nmax_iterations: {value}\n")
+
+    assert load_config(config_path).max_iterations == value
+
+
+@pytest.mark.parametrize("value", [0, 65, -1, "true", "1.5", "24.0", "", "True"])
+def test_load_config_rejects_invalid_max_iterations(tmp_path, value):
+    config_path = write_config(tmp_path / "config.yaml", f"model: deepseek-chat\nmax_iterations: {value}\n")
+
+    with pytest.raises(ConfigError, match="max_iterations"):
+        load_config(config_path)
+
+
+def test_app_config_rejects_bool_and_non_integer_max_iterations():
+    for value in (True, 24.0, "24", 0, 65):
+        with pytest.raises(ConfigError, match="max_iterations"):
+            AppConfig(model="deepseek-chat", max_iterations=value)
 
 
 def test_load_config_rejects_missing_file(tmp_path):

@@ -529,6 +529,85 @@ def test_shell_gateway_rejects_tool_hidden_by_active_skill(tmp_path):
     assert tool.calls == 0
 
 
+def test_hook_shell_gateway_snapshot_is_independent_of_later_permission_scope(tmp_path):
+    from newcode.permissions.normalizer import build_permission_request
+    from newcode.tools.types import ToolCall
+
+    tool = _FakeRunCommand()
+    registry = ToolRegistry()
+    registry.register(tool)
+    base = PermissionManager(mode=PermissionMode.STRICT)
+    call = ToolCall("scope-call", "run_command", {"command": "git status"}, "{}")
+    context = ToolContext(workspace_root=tmp_path)
+    request = build_permission_request(call, context, base.mode, tool)
+    base._session_rules.add_allow_for_request(request)
+    active = {"manager": base.clone_noninteractive(include_session_rules=False)}
+    gateway = HookToolGateway(
+        base, registry, context,
+        permission_manager_provider=lambda: active["manager"],
+    )
+
+    captured = gateway.snapshot()
+    active["manager"] = base
+    assert captured.permission_manager.session_rules.rules == ()
+    assert len(base.session_rules.rules) == 1
+    assert not captured.run_shell("git status", 1).ok
+    assert tool.calls == 0
+
+
+def test_async_hook_shell_uses_permission_snapshot_captured_at_enqueue():
+    observed = []
+
+    class Gateway:
+        def __init__(self, current):
+            self.current = current
+
+        def snapshot(self):
+            return Gateway(self.current)
+
+        def run_shell(self, _command, _timeout):
+            observed.append(self.current)
+            return HookGatewayResult(True)
+
+    gateway = Gateway("webhook-deny-by-default")
+    runner = HookActionRunner(shell_gateway=gateway)
+    rule = _rule(kind=HookActionType.SHELL, arguments={"command": "git status", "timeout_seconds": 1},
+                 async_requested=True)
+    assert runner.submit(rule, _do_context(), 0)
+    gateway.current = "web-session-allow"
+    assert _wait_for(lambda: bool(observed))
+    assert observed == ["webhook-deny-by-default"]
+    assert runner.shutdown()
+
+
+def test_hook_async_shell_gateway_captures_request_permission_snapshot(tmp_path):
+    from newcode.permissions.normalizer import build_permission_request
+    from newcode.tools.types import ToolCall
+
+    tool = _FakeRunCommand()
+    registry = ToolRegistry()
+    registry.register(tool)
+    base = PermissionManager(mode=PermissionMode.STRICT)
+    call = ToolCall("allow-call", "run_command", {"command": "git status"}, "{}")
+    request = build_permission_request(call, ToolContext(workspace_root=tmp_path), base.mode, tool)
+    base._session_rules.add_allow_for_request(request)
+    active = {"manager": base}
+    gateway = HookToolGateway(
+        base, registry, ToolContext(workspace_root=tmp_path),
+        permission_manager_provider=lambda: active["manager"],
+    )
+    isolated = base.clone_noninteractive(include_session_rules=False)
+    active["manager"] = isolated
+    captured = gateway.snapshot()
+    active["manager"] = base
+
+    assert captured.permission_manager is not base
+    assert captured.permission_manager.session_rules.rules == ()
+    assert len(base.session_rules.rules) == 1
+    assert not captured.run_shell("git status", 1).ok
+    assert tool.calls == 0
+
+
 def test_shell_hard_deny_even_in_trusted_mode(tmp_path):
     gateway, tool, confirmer = _gateway(tmp_path, PermissionMode.TRUSTED)
     assert not gateway.run_shell("shutdown /s", 1).ok

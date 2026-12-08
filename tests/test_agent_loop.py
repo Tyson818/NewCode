@@ -15,7 +15,7 @@ from newcode.agent import (
     StopReason,
 )
 from newcode.agent.mode import AgentMode
-from newcode.providers.base import ProviderError, ProviderEvent, TextDelta, ToolCallEvent
+from newcode.providers.base import FinishReasonEvent, ProviderError, ProviderEvent, TextDelta, ToolCallEvent
 from newcode.session import ChatSession
 from newcode.tools.registry import ToolRegistry
 from newcode.tools.types import JsonObject, ToolCall, ToolContext, ToolResult, ToolSpec
@@ -175,6 +175,30 @@ def test_plain_chat_outputs_text_final_answer_and_session(tmp_path):
     assert_session_has_no_prompt_pollution(session)
 
 
+def test_provider_finish_reason_is_preserved_on_final_and_truncation_is_not_success(tmp_path):
+    final_provider = FakeProvider([[TextDelta("完整回复"), FinishReasonEvent("stop")]])
+    final_session = ChatSession()
+    final_events = list(make_loop(final_provider, tmp_path, session=final_session).run("答复"))
+    assert final_events[-1] == AgentFinalAnswer("完整回复", finish_reason="stop")
+    assert final_session.messages[-1].content == "完整回复"
+
+    truncated_provider = FakeProvider([[TextDelta("部分输出"), FinishReasonEvent("length")]])
+    truncated_session = ChatSession()
+    truncated_events = list(make_loop(truncated_provider, tmp_path, session=truncated_session).run("长答复"))
+    assert stopped_events(truncated_events)[-1].reason == StopReason.PROVIDER_OUTPUT_TRUNCATED
+    assert not any(isinstance(message, AgentFinalAnswer) for message in truncated_events)
+    assert [message.role for message in truncated_session.messages] == ["user"]
+
+
+def test_empty_provider_response_is_a_stop_not_a_successful_blank_final(tmp_path):
+    session = ChatSession()
+    events = list(make_loop(FakeProvider([[FinishReasonEvent("stop")]]), tmp_path, session=session).run("空回复"))
+
+    assert stopped_events(events)[-1].reason == StopReason.EMPTY_RESPONSE
+    assert not any(isinstance(event, AgentFinalAnswer) for event in events)
+    assert [message.role for message in session.messages] == ["user"]
+
+
 def test_agent_loop_uses_injected_prompt_builder_with_context(tmp_path):
     provider = FakeProvider([[TextDelta("ok")]])
     session = ChatSession()
@@ -285,6 +309,28 @@ def test_max_iterations_stops(tmp_path):
 
     assert len(provider.calls) == 2
     assert stopped_events(events)[-1].reason == StopReason.MAX_ITERATIONS
+    assert stopped_events(events)[-1].iteration == 2
+    assert stopped_events(events)[-1].max_iterations == 2
+
+
+def test_iteration_counter_resets_for_each_request_on_reused_loop(tmp_path):
+    provider = FakeProvider(
+        [
+            [ToolCallEvent([tool_call(call_id="first")])],
+            [ToolCallEvent([tool_call(call_id="second")])],
+        ]
+    )
+    loop = make_loop(
+        provider, tmp_path,
+        config=AgentLoopConfig(max_iterations=1, unknown_tool_threshold=8, tool_error_threshold=8),
+    )
+
+    first = list(loop.run("第一请求"))
+    second = list(loop.run("第二请求"))
+
+    assert len(provider.calls) == 2
+    assert [stopped_events(events)[-1].iteration for events in (first, second)] == [1, 1]
+    assert [stopped_events(events)[-1].max_iterations for events in (first, second)] == [1, 1]
 
 
 def test_immediate_provider_error_stops(tmp_path):

@@ -16,6 +16,9 @@ DEFAULT_WORKSPACE_ROOT = "."
 DEFAULT_TOOL_TIMEOUT_SECONDS = 30.0
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 30.0
 DEFAULT_PERMISSION_MODE = PermissionMode.DEFAULT
+DEFAULT_MAX_ITERATIONS = 24
+MIN_MAX_ITERATIONS = 1
+MAX_MAX_ITERATIONS = 64
 
 
 class ConfigError(Exception):
@@ -31,6 +34,10 @@ class AppConfig:
     tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS
     command_timeout_seconds: float = DEFAULT_COMMAND_TIMEOUT_SECONDS
     permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE
+    max_iterations: int = DEFAULT_MAX_ITERATIONS
+
+    def __post_init__(self) -> None:
+        _validate_max_iterations(self.max_iterations)
 
 
 def load_config(path: Path) -> AppConfig:
@@ -63,6 +70,7 @@ def load_config(path: Path) -> AppConfig:
         DEFAULT_COMMAND_TIMEOUT_SECONDS,
     )
     permission_mode = raw.get("permission_mode", DEFAULT_PERMISSION_MODE.value)
+    max_iterations = raw.get("max_iterations", DEFAULT_MAX_ITERATIONS)
 
     return AppConfig(
         model=_require_non_empty_string(model, "model"),
@@ -78,6 +86,7 @@ def load_config(path: Path) -> AppConfig:
             "command_timeout_seconds",
         ),
         permission_mode=_parse_permission_mode(permission_mode),
+        max_iterations=_validate_max_iterations(max_iterations),
     )
 
 
@@ -110,3 +119,9 @@ def _parse_permission_mode(value: Any) -> PermissionMode:
     except ValueError as exc:
         allowed = ", ".join(item.value for item in PermissionMode)
         raise ConfigError(f"配置项 permission_mode 必须是以下之一：{allowed}") from exc
+
+
+def _validate_max_iterations(value: Any) -> int:
+    if type(value) is not int or not MIN_MAX_ITERATIONS <= value <= MAX_MAX_ITERATIONS:
+        raise ConfigError("配置项 max_iterations 必须是 1–64 的整数")
+    return value

@@ -57,6 +57,26 @@ class PermissionManager:
     def session_rules(self) -> PermissionRuleSet:
         return self._session_rules.as_rule_set()
 
+    def reset_session_grants(self) -> None:
+        """清除当前交互 session 的 HITL grant，不改动持久化规则或 Permission mode。"""
+
+        self._session_rules = SessionPermissionRules()
+
+    def clone_noninteractive(self, *, include_session_rules: bool = True) -> PermissionManager:
+        """创建独立 Permission 状态副本，不共享可变 session grant 或 confirmer。"""
+
+        if type(include_session_rules) is not bool:
+            raise ValueError("permission_clone_invalid")
+        return PermissionManager(
+            mode=self.mode,
+            session_rules=self.session_rules if include_session_rules else None,
+            local_project_rules=self.local_project_rules,
+            project_rules=self.project_rules,
+            user_global_rules=self.user_global_rules,
+            rule_load_errors=self.rule_load_errors,
+            confirmer=DenyByDefaultConfirmer(),
+        )
+
     def check(self, tool_call: Any, context: Any, tool: Any | None = None) -> PermissionDecision:
         request = build_permission_request(tool_call, context, self.mode, tool)
 

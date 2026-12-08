@@ -8,7 +8,7 @@ from html import unescape
 from typing import Any
 
 from newcode.config import AppConfig
-from newcode.providers.base import ProviderError, ProviderEvent, TextDelta, ToolCallEvent
+from newcode.providers.base import FinishReasonEvent, ProviderError, ProviderEvent, TextDelta, ToolCallEvent
 from newcode.session import ChatMessage
 from newcode.tools.types import ToolCall
 
@@ -87,9 +87,14 @@ class DeepSeekProvider:
         dsml_buffer = ""
         dsml_mode = False
         pending_text = ""
+        finish_reason: str | None = None
+        stream = None
         try:
             stream = self.client.chat.completions.create(**request)
             for chunk in stream:
+                reason = _extract_finish_reason(chunk)
+                if reason is not None:
+                    finish_reason = reason
                 text = _extract_delta_text(chunk)
                 if text:
                     pending_text += text
@@ -133,10 +138,16 @@ class DeepSeekProvider:
                     )
                 else:
                     yield TextDelta(DISALLOWED_TOOL_CALL_TEXT)
+            if finish_reason is not None:
+                yield FinishReasonEvent(finish_reason)
         except ProviderError:
             raise
         except Exception as exc:
             raise ProviderError("模型服务请求失败，请稍后重试。", exc) from exc
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
 
 
 def message_to_provider_dict(message: ChatMessage) -> dict[str, object]:
@@ -170,6 +181,18 @@ def _extract_delta_text(chunk: Any) -> str:
     delta = _first_choice_delta(chunk)
     content = _get_attr_or_key(delta, "content")
     return content if isinstance(content, str) else ""
+
+
+def _extract_finish_reason(chunk: Any) -> str | None:
+    choices = _get_attr_or_key(chunk, "choices")
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return None
+    reason = _get_attr_or_key(choices[0], "finish_reason")
+    if reason is None:
+        return None
+    if not isinstance(reason, str) or not reason or len(reason) > 64:
+        raise ProviderError("模型服务返回了无效的结束原因。")
+    return reason
 
 
 def _try_finish_dsml(

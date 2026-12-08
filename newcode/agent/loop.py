@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 import json
 import re
 from pathlib import Path
@@ -140,12 +141,17 @@ class AgentLoop:
         if not _is_cancelled(cancel_flag):
             self._emit_hook(HookEvent.TURN_START, mode)
         ended = False
+        last_iteration: int | None = None
         try:
             for event in self._run_core(user_input, mode=mode, cancel_flag=cancel_flag):
+                if isinstance(event, AgentIterationStarted):
+                    last_iteration = event.iteration
                 if isinstance(event, AgentFinalAnswer):
                     self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": "final_answer"})
                     ended = True
                 elif isinstance(event, AgentStopped):
+                    if event.max_iterations is None:
+                        event = replace(event, max_iterations=self.config.max_iterations)
                     if event.reason is StopReason.USER_CANCELLED:
                         self._emit_hook(HookEvent.TURN_CANCELLED, mode, {"stop.reason": "user_cancelled"})
                     elif event.reason is StopReason.PROVIDER_ERROR:
@@ -161,8 +167,14 @@ class AgentLoop:
         except Exception:
             if not ended:
                 self._emit_hook(HookEvent.TURN_EXCEPTION, mode, {"exception.kind": "agent_exception"})
-                self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": "exception"})
-            raise
+                stopped = AgentStopped(
+                    StopReason.INTERNAL_ERROR,
+                    "本轮因内部执行错误停止；请检查安全诊断后重试。",
+                    iteration=last_iteration,
+                    max_iterations=self.config.max_iterations,
+                )
+                self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": StopReason.INTERNAL_ERROR.value})
+                yield stopped
 
     def _run_core(
         self,
@@ -225,6 +237,9 @@ class AgentLoop:
                     self.context_manager.prepare(self._generate_summary)
                 self._emit_hook(HookEvent.BEFORE_MODEL_REQUEST, mode)
                 injections = self.hook_actions.consume_prompt_injections() if self.hook_actions is not None else ()
+                if _is_cancelled(cancel_flag):
+                    yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型请求。", iteration=iteration)
+                    return
                 provider_events = self.provider.stream_chat(
                     self._provider_messages(mode, iteration, injections),
                     tools=self.registry.to_openai_tools(self._visible_tool_names(mode)),
@@ -238,7 +253,30 @@ class AgentLoop:
                 )
                 return
 
-            yield from collector.consume(provider_events)
+            def active_provider_events():
+                events = iter(provider_events)
+                while not _is_cancelled(cancel_flag):
+                    event = next(events, None)
+                    if event is None or _is_cancelled(cancel_flag):
+                        return
+                    yield event
+
+            collected = collector.consume(active_provider_events())
+            try:
+                while not _is_cancelled(cancel_flag):
+                    event = next(collected, None)
+                    if event is None or _is_cancelled(cancel_flag):
+                        break
+                    yield event
+            finally:
+                collected.close()
+                close = getattr(provider_events, "close", None)
+                if callable(close):
+                    close()
+
+            if _is_cancelled(cancel_flag):
+                yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型回复。", iteration=iteration)
+                return
             turn_result = collector.result
 
             if turn_result.provider_error is not None:
@@ -249,23 +287,68 @@ class AgentLoop:
                 )
                 return
 
+            finish_reason = turn_result.finish_reason
+            if finish_reason == "length":
+                yield AgentStopped(
+                    StopReason.PROVIDER_OUTPUT_TRUNCATED,
+                    "模型输出达到长度限制，当前内容不视为完整回复。",
+                    iteration=iteration,
+                    finish_reason=finish_reason,
+                )
+                return
+            if finish_reason == "content_filter":
+                yield AgentStopped(
+                    StopReason.PROVIDER_CONTENT_FILTERED,
+                    "模型服务因内容策略结束了本次响应。",
+                    iteration=iteration,
+                    finish_reason=finish_reason,
+                )
+                return
+            if finish_reason not in {None, "stop", "tool_calls"}:
+                yield AgentStopped(
+                    StopReason.PROVIDER_FINISH_REASON_UNSUPPORTED,
+                    "模型服务返回了当前客户端不能安全处理的结束原因。",
+                    iteration=iteration,
+                    finish_reason=finish_reason[:64],
+                )
+                return
             self._emit_hook(HookEvent.AFTER_MODEL_RESPONSE, mode)
+            if _is_cancelled(cancel_flag):
+                yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型回复。", iteration=iteration)
+                return
 
             if self.context_manager is not None:
                 self.context_manager.record_usage(turn_result.usage)
 
             if not turn_result.tool_calls:
+                if finish_reason == "tool_calls":
+                    yield AgentStopped(
+                        StopReason.PROVIDER_FINISH_REASON_UNSUPPORTED,
+                        "模型服务报告工具调用结束，但没有提供可验证的工具调用。",
+                        iteration=iteration,
+                        finish_reason=finish_reason,
+                    )
+                    return
+                if not turn_result.assistant_content.strip():
+                    yield AgentStopped(
+                        StopReason.EMPTY_RESPONSE,
+                        "模型服务结束了请求，但没有返回可显示的回复。",
+                        iteration=iteration,
+                        finish_reason=finish_reason,
+                    )
+                    return
                 if turn_result.assistant_content.strip():
                     self.session.add_assistant_message(turn_result.assistant_content)
-                yield AgentFinalAnswer(turn_result.assistant_content)
+                yield AgentFinalAnswer(
+                    turn_result.assistant_content,
+                    finish_reason=finish_reason,
+                )
                 if self.memory_service is not None:
                     try:
                         self.memory_service.submit(self.session.messages)
                     except Exception:
                         pass
                 return
-
-            self.session.add_assistant_tool_calls(turn_result.tool_calls)
 
             for tool_call in turn_result.tool_calls:
                 yield AgentToolCallStarted(tool_call, iteration=iteration)
@@ -279,6 +362,7 @@ class AgentLoop:
                     disallowed_tool_call,
                     mode,
                 )
+                self.session.add_assistant_tool_call(disallowed_tool_call)
                 self.session.add_tool_result(disallowed_tool_call.id, result)
                 yield AgentToolError(
                     tool_call=disallowed_tool_call,
@@ -303,16 +387,25 @@ class AgentLoop:
                 return
 
             permission_records, allowed_tool_calls, allowed_indexes = self._precheck_permissions(
-                turn_result.tool_calls,
+                turn_result.tool_calls, cancel_flag=cancel_flag,
             )
+
+            if _is_cancelled(cancel_flag):
+                yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消，本轮不会继续执行工具。", iteration=iteration)
+                return
 
             hook_records, allowed_tool_calls, allowed_indexes = self._precheck_hooks(
                 allowed_tool_calls, allowed_indexes, mode,
             )
 
+            def execute_if_active(call: ToolCall) -> ToolResult:
+                if _is_cancelled(cancel_flag):
+                    return ToolResult.failure(call.name, "tool_cancelled", "取消后未执行此工具。")
+                return self._execute_tool_call(call)
+
             scheduled_records = self.scheduler.execute(
                 allowed_tool_calls,
-                self._execute_tool_call,
+                execute_if_active,
                 self._make_unknown_tool_result,
             )
             execution_records = [
@@ -331,20 +424,17 @@ class AgentLoop:
                 allowed_indexes[record.index]
                 for record in scheduled_records
                 if self.registry.get(record.tool_call.name) is not None
+                and not (record.result.error and record.result.error.code == "tool_cancelled")
             }
 
+            # 工具交换完整写入后才发送 UI 事件。取消不会丢掉已执行工具的真实结果。
+            self.session.add_assistant_tool_calls(turn_result.tool_calls)
             for record in execution_records:
-                if _is_cancelled(cancel_flag):
-                    yield AgentStopped(
-                        StopReason.USER_CANCELLED,
-                        "用户已取消，本轮不会继续执行工具。",
-                        iteration=iteration,
-                    )
-                    return
+                self.session.add_tool_result(record.tool_call.id, record.result)
 
+            for record in execution_records:
                 tool_call = record.tool_call
                 result = record.result
-                self.session.add_tool_result(tool_call.id, result)
                 if record.index in executed_indexes:
                     self._emit_hook(HookEvent.AFTER_TOOL, mode, {
                         **self._hook_tool_fields(tool_call),
@@ -364,6 +454,9 @@ class AgentLoop:
                     iteration=iteration,
                     details=result.error.details if result.error else {},
                 )
+
+                if _is_cancelled(cancel_flag):
+                    continue
 
                 if result.error and result.error.code == "unknown_tool":
                     consecutive_unknown_tools += 1
@@ -388,6 +481,10 @@ class AgentLoop:
                         iteration=iteration,
                     )
                     return
+
+            if _is_cancelled(cancel_flag):
+                yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消，本轮不会继续执行工具。", iteration=iteration)
+                return
 
         yield AgentStopped(
             StopReason.MAX_ITERATIONS,
@@ -660,6 +757,8 @@ class AgentLoop:
     def _precheck_permissions(
         self,
         tool_calls: list[ToolCall],
+        *,
+        cancel_flag: Any | None = None,
     ) -> tuple[list[ToolExecutionRecord], list[ToolCall], list[int]]:
         denied_records: list[ToolExecutionRecord] = []
         allowed_tool_calls: list[ToolCall] = []
@@ -673,6 +772,8 @@ class AgentLoop:
                 publish_permissions(self.permission_manager)
 
         for index, tool_call in enumerate(tool_calls):
+            if _is_cancelled(cancel_flag):
+                break
             if self.team_runtime is not None:
                 from newcode.teams.tools import TEAM_TOOLS, validate_arguments
                 from newcode.teams.types import TeamError

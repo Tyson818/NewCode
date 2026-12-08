@@ -294,6 +294,7 @@ class HookToolGateway:
     def __init__(
         self, permission_manager: PermissionManager, registry: ToolRegistry,
         tool_context: ToolContext, *, tool_visible: Callable[[str], bool] | None = None,
+        permission_manager_provider: Callable[[], PermissionManager | None] | None = None,
     ) -> None:
         # 避免模块加载时触发 agent 包初始化，形成 actions ↔ AgentLoop 循环导入。
         from newcode.agent.scheduler import ToolScheduler
@@ -302,7 +303,25 @@ class HookToolGateway:
         self.registry = registry
         self.tool_context = tool_context
         self.tool_visible = tool_visible
+        self.permission_manager_provider = permission_manager_provider
         self.scheduler = ToolScheduler(registry)
+
+    def snapshot(self) -> HookToolGateway:
+        """捕获 Hook 发射时的 Permission 状态，避免异步动作晚读其他请求状态。"""
+
+        source = self.permission_manager
+        if self.permission_manager_provider is not None:
+            try:
+                source = self.permission_manager_provider() or source
+            except Exception:
+                return HookToolGateway(
+                    self.permission_manager.clone_noninteractive(include_session_rules=False),
+                    self.registry, self.tool_context, tool_visible=lambda _name: False,
+                )
+        return HookToolGateway(
+            source.clone_noninteractive(), self.registry, self.tool_context,
+            tool_visible=self.tool_visible,
+        )
 
     def run_shell(self, command: str, timeout_seconds: float) -> HookGatewayResult:
         if self.tool_visible is not None:
@@ -400,15 +419,26 @@ class HookActionRunner:
         with self._lock:
             if self._closed or generation != self._generation:
                 return False
+        shell_gateway = self.shell_gateway
+        if rule.action.type is HookActionType.SHELL and shell_gateway is not None:
+            snapshot = getattr(shell_gateway, "snapshot", None)
+            if callable(snapshot):
+                try:
+                    shell_gateway = snapshot()
+                except Exception:
+                    self._record("hook_action_failed", rule)
+                    return False
         if rule.async_requested:
             if rule.event is HookEvent.BEFORE_TOOL:
                 self._record("hook_action_failed", rule)
                 return False
-            accepted = self.worker.submit(lambda: self._perform(rule, context, generation))
+            accepted = self.worker.submit(
+                lambda: self._perform(rule, context, generation, shell_gateway=shell_gateway)
+            )
             if not accepted:
                 self._record("hook_action_failed", rule)
             return accepted
-        return self._perform(rule, context, generation)
+        return self._perform(rule, context, generation, shell_gateway=shell_gateway)
 
     def shutdown(self, timeout_seconds: float = 1.0) -> bool:
         with self._lock:
@@ -432,7 +462,10 @@ class HookActionRunner:
         with self._lock:
             self._diagnostics.append(HookDiagnostic("hook_action_failed", HookSource.USER))
 
-    def _perform(self, rule: HookRule, context: HookContext, generation: int) -> bool:
+    def _perform(
+        self, rule: HookRule, context: HookContext, generation: int,
+        *, shell_gateway: ShellGateway | None = None,
+    ) -> bool:
         with self._lock:
             if self._closed or generation != self._generation:
                 return False
@@ -473,10 +506,10 @@ class HookActionRunner:
                     marker in command for marker in ("$", "%", "{", "}", "&", "|", ";", "<", ">", "\n", "\r")
                 ):
                     code = "hook_action_failed"
-                elif self.shell_gateway is None:
+                elif shell_gateway is None:
                     code = "hook_action_failed"
                 else:
-                    result = self.shell_gateway.run_shell(command, timeout)
+                    result = shell_gateway.run_shell(command, timeout)
                     code = result.code if not result.ok else None
             elif rule.action.type is HookActionType.HTTP_REQUEST:
                 code = self._http_request(rule, timeout)

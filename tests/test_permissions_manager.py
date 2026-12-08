@@ -247,15 +247,19 @@ def test_manager_invalid_rule_load_error_denies_at_source_layer(tmp_path):
     assert "rule_load_errors" in decision.normalized_args
 
 
-def test_manager_falls_back_to_permission_mode_without_matching_rules(tmp_path):
-    decision = PermissionManager(mode=PermissionMode.DEFAULT).check(
+def test_default_mode_confirms_shell_command_without_matching_rules(tmp_path):
+    confirmer = FakeConfirmer(
+        ConfirmationResult(False, ConfirmationScope.ONCE, "not approved")
+    )
+    decision = PermissionManager(mode=PermissionMode.DEFAULT, confirmer=confirmer).check(
         tool_call("run_command", {"command": "git status"}),
         ToolContext(workspace_root=tmp_path),
     )
 
-    assert decision.decision is PermissionDecisionValue.ALLOW
-    assert decision.layer is PermissionLayer.PERMISSION_MODE
-
+    assert decision.decision is PermissionDecisionValue.DENY
+    assert decision.layer is PermissionLayer.HITL_CONFIRMATION
+    assert decision.risk_level.value == "medium"
+    assert len(confirmer.calls) == 1
 
 def test_manager_sensitive_file_policy_requires_confirmation(tmp_path):
     decision = PermissionManager(mode=PermissionMode.DEFAULT).check(
