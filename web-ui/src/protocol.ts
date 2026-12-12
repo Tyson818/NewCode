@@ -220,9 +220,9 @@ export function isChatNearBottom(scrollHeight: number, scrollTop: number, client
   return scrollHeight - scrollTop - clientHeight <= threshold
 }
 
-export function shouldSendComposer(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'isComposing' | 'keyCode' | 'repeat'>,
+export function shouldSendComposer(event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'isComposing' | 'keyCode' | 'repeat'>,
   composing: boolean, canSubmit: boolean): boolean {
-  return canSubmit && event.key === 'Enter' && event.ctrlKey && !event.repeat &&
+  return canSubmit && event.key === 'Enter' && !event.shiftKey && !event.repeat &&
     !composing && !event.isComposing && event.keyCode !== 229
 }
 
@@ -344,6 +344,13 @@ export function discardPendingAssistant(entries: ChatEntry[]): ChatEntry[] {
 
 export function toolFailureNotice(toolName: string, code: string): string {
   return `${toolName} 执行失败（${code}）。请查看工具记录并核实实际状态；该结果不能证明副作用已完成。`
+}
+
+/** 成功完成的回复仍可同时保留本轮独立工具失败的提示。 */
+export function completedTurnStatus(hadToolFailure: boolean): string {
+  return hadToolFailure
+    ? '回复完成，但本轮有工具失败；请核实工具记录与实际状态。'
+    : '回复完成。'
 }
 
 export function describeTurnStop(code: string, iteration?: unknown, maxIterations?: unknown): string {

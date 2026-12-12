@@ -836,6 +836,73 @@ def test_web_slash_command_event_survives_turn_completion_snapshot(tmp_path, tex
     assert provider.calls == 0
 
 
+class _PlainAnswerProvider:
+    def __init__(self):
+        self.calls = 0
+
+    def stream_chat(self, messages, tools=None, allow_tool_calls=True):
+        from newcode.providers.base import FinishReasonEvent, TextDelta
+        self.calls += 1
+        yield TextDelta("读取请求已完成。")
+        yield FinishReasonEvent("stop")
+
+
+def test_unknown_slash_then_plain_turn_keeps_event_and_snapshot_identity_order(tmp_path):
+    provider = _PlainAnswerProvider()
+    application = _real_application(tmp_path, provider)
+    app = create_web_app(application, port=8765, access_token="t" * 48)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"}) as websocket:
+            websocket.send_json({"type": "auth", "token": "t" * 48})
+            websocket.receive_json()  # connection.ready
+            websocket.receive_json()  # initial session.snapshot
+
+            websocket.send_json({"type": "turn.submit", "request_id": "unknown-request", "text": "/sye6602-unknown"})
+            unknown_events = []
+            while not (
+                any(event["type"] == "command.error" for event in unknown_events)
+                and any(event["type"] == "session.state" and event.get("request_id") == "unknown-request"
+                        and event["payload"].get("busy") is False for event in unknown_events)
+                and any(event["type"] == "session.snapshot" for event in unknown_events)
+            ):
+                unknown_events.append(websocket.receive_json())
+            command_error = next(event for event in unknown_events if event["type"] == "command.error")
+            unknown_snapshot = next(event for event in unknown_events if event["type"] == "session.snapshot")
+
+            websocket.send_json({"type": "turn.submit", "request_id": "read-request", "text": "读取项目说明并概述"})
+            read_events = []
+            while not (
+                any(event["type"] == "assistant.final" for event in read_events)
+                and any(event["type"] == "session.state" and event.get("request_id") == "read-request"
+                        and event["payload"].get("busy") is False for event in read_events)
+                and any(event["type"] == "session.snapshot" for event in read_events)
+            ):
+                read_events.append(websocket.receive_json())
+            read_snapshot = next(event for event in read_events if event["type"] == "session.snapshot")
+
+    assert command_error["request_id"] == "unknown-request"
+    assert command_error["payload"]["code"] == "command_unknown"
+    unknown_user_event = next(event for event in unknown_events if event["type"] == "message.user")
+    assert unknown_user_event["request_id"] == "unknown-request"
+    unknown_types = [event["type"] for event in unknown_events]
+    assert unknown_types.index("message.user") < unknown_types.index("command.error")
+    assert unknown_types.index("command.error") < unknown_types.index("session.snapshot")
+    assert unknown_snapshot["payload"]["messages"] == []  # 未知 slash 与错误卡是前端本地回显
+    assert provider.calls == 1
+    request_events = [event for event in read_events if event["type"] in {"message.user", "assistant.delta", "assistant.final"}]
+    assert [event["request_id"] for event in request_events] == [
+        "read-request", "read-request", "read-request",
+    ]
+    request_types = [event["type"] for event in request_events]
+    assert request_types == ["message.user", "assistant.delta", "assistant.final"]
+    assert read_events.index(request_events[-1]) < read_events.index(read_snapshot)
+    rows = read_snapshot["payload"]["messages"]
+    assert [(row["role"], row["request_id"]) for row in rows] == [
+        ("user", "read-request"), ("assistant", "read-request"),
+    ]
+    assert rows[-1]["content"] == "读取请求已完成。"
+
+
 def test_resume_projects_legacy_jsonl_final_reply_into_web_snapshot(tmp_path):
     """旧 JSONL 没有 request/message ID 时，/resume 仍须把归档正文交给页面快照。"""
     from datetime import datetime, timedelta, timezone

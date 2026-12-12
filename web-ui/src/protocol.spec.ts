@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canSelectSavedSession, composerPrimaryLabel, createSessionRenameMessage, finishStoppedReply, newChatSnapshotMatches, normalizeSessionTitle, parseEnvelope, permissionFeedbackPhase, projectToolRecords, sessionRestoreSnapshotMatches, sessionRowsForLatestResponse, sessionsWithConfirmedNewChat, shouldSendComposer, shouldShowStopButton, toolEventKey, type ChatEntry, type Envelope } from './protocol'
+import { canSelectSavedSession, completedTurnStatus, composerPrimaryLabel, createSessionRenameMessage, finishStoppedReply, newChatSnapshotMatches, normalizeSessionTitle, parseEnvelope, permissionFeedbackPhase, projectToolRecords, sessionRestoreSnapshotMatches, sessionRowsForLatestResponse, sessionsWithConfirmedNewChat, shouldSendComposer, shouldShowStopButton, toolEventKey, type ChatEntry, type Envelope } from './protocol'
 
 describe('工作台交互', () => {
   it('新聊天只接受匹配且确实切换到空闲空会话的 /clear 快照', () => {
@@ -52,14 +52,21 @@ describe('工作台交互', () => {
       .toEqual([alpha.session_id, beta.session_id])
   })
 
-  it('仅在可发送且未组字时接受 Ctrl+Enter', () => {
-    const key = { key: 'Enter', ctrlKey: true, isComposing: false, keyCode: 13, repeat: false }
+  it('Enter 发送、Shift+Enter 换行，中文输入法组字期间不误发', () => {
+    const key = { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13, repeat: false }
     expect(shouldSendComposer(key, false, true)).toBe(true)
-    for (const overrides of [{ ctrlKey: false }, { isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    expect(shouldSendComposer({ ...key, shiftKey: true }, false, true)).toBe(false)
+    for (const overrides of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
       expect(shouldSendComposer({ ...key, ...overrides }, false, true)).toBe(false)
     }
     expect(shouldSendComposer(key, true, true)).toBe(false)
     expect(shouldSendComposer(key, false, false)).toBe(false)
+  })
+
+  it('独立工具失败仍保留记录，同时明确最终回复已完成', () => {
+    expect(completedTurnStatus(false)).toBe('回复完成。')
+    expect(completedTurnStatus(true)).toContain('回复完成，但本轮有工具失败')
+    expect(completedTurnStatus(true)).toContain('核实工具记录')
   })
 
   it('仅历史会话恢复时隐藏停止按钮，普通运行任务仍显示', () => {
@@ -364,6 +371,40 @@ describe('WebSocket 协议投影', () => {
     let sent = false
     expect(submitPermissionDecision(gate, binding, 'o', 1_000, () => { sent = true; return true })).toBe('expired')
     expect(sent).toBe(false)
+  })
+
+  it('未知 slash 错误后续聊时按 request ID 保持原顺序，重复快照不重排或重复', () => {
+    const unknownRequest: ChatEntry = {
+      id: 'unknown-request-user', role: 'user', content: '/sye6602-unknown',
+      sessionId: 's1', requestId: 'unknown-request', keepOnSnapshot: true,
+    }
+    const errorCard: ChatEntry = {
+      id: 'unknown-error', role: 'error', content: 'command_unknown',
+      sessionId: 's1', requestId: 'unknown-request', keepOnSnapshot: true,
+    }
+    const readRequest: ChatEntry = {
+      id: 'read-request-user', role: 'user', content: '读取项目说明并概述',
+      sessionId: 's1', requestId: 'read-request', keepOnSnapshot: true,
+    }
+    const reply: ChatEntry = {
+      id: 'read-reply', role: 'assistant', content: '读取请求已完成。',
+      sessionId: 's1', requestId: 'read-request', messageId: 'read-reply-message',
+    }
+    const snapshot = [
+      { role: 'user', content: readRequest.content, request_id: 'read-request', message_id: 'read-request-message' },
+      { role: 'assistant', content: reply.content, request_id: 'read-request', message_id: reply.messageId },
+    ]
+    const live = [unknownRequest, errorCard, readRequest, reply]
+    const afterTurnSnapshot = mergeSnapshotChat(snapshot, live, 's1')
+    const afterRefreshSnapshot = mergeSnapshotChat(snapshot, afterTurnSnapshot, 's1')
+
+    expect(afterTurnSnapshot.map(item => [item.role, item.content])).toEqual([
+      ['user', '/sye6602-unknown'], ['error', 'command_unknown'],
+      ['user', '读取项目说明并概述'], ['assistant', '读取请求已完成。'],
+    ])
+    expect(afterRefreshSnapshot.map(item => item.id)).toEqual(afterTurnSnapshot.map(item => item.id))
+    expect(afterRefreshSnapshot).toHaveLength(4)
+    expect(afterRefreshSnapshot.filter(item => item.requestId === 'read-request')).toHaveLength(2)
   })
 
   it('会话快照刷新后保留当前会话的临时 slash 输入和命令输出', () => {

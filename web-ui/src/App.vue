@@ -7,7 +7,7 @@ import ToolPanel from './components/ToolPanel.vue'
 import PermissionPanel from './components/PermissionPanel.vue'
 import SessionSidebar from './components/SessionSidebar.vue'
 import { DelayedRequestBusyNotice, DelayedSessionSwitchNotice, SessionListRefreshNotice } from './sessionSwitchNotice'
-import { assistantStreamComplete, belongsToActiveRequest, canSelectSavedSession, createAssistantStreamBuffer, createSessionRenameMessage, createSessionReorderMessage, createSessionTrashMessage, describeTurnStop, discardPendingAssistant, finishStoppedReply, limitChatHistory, markPendingToolsUnconfirmed, mergeSnapshotChat, newChatSnapshotMatches, normalizeSessionTitle, parseEnvelope, permissionConnectionClosed, permissionEventMatches, permissionFeedbackPhase, PermissionDecisionGate, projectToolRecords, recordAssistantChunk, restoreToolRecords, sessionRestoreSnapshotMatches, sessionRowsForLatestResponse, sessionsWithConfirmedNewChat, sha256Hex, snapshotReplyMatches, submitPermissionDecision, toolEventKey, toolFailureNotice, type AssistantStreamBuffer, type ChatEntry, type Choice, type Envelope, type PermissionBinding, type PermissionPhase, type PendingSessionRestore, type RecycledSessionSummary, type SavedSessionSummary, type ScopedToolRecord, type WebToolRecord } from './protocol'
+import { assistantStreamComplete, belongsToActiveRequest, canSelectSavedSession, completedTurnStatus, createAssistantStreamBuffer, createSessionRenameMessage, createSessionReorderMessage, createSessionTrashMessage, describeTurnStop, discardPendingAssistant, finishStoppedReply, limitChatHistory, markPendingToolsUnconfirmed, mergeSnapshotChat, newChatSnapshotMatches, normalizeSessionTitle, parseEnvelope, permissionConnectionClosed, permissionEventMatches, permissionFeedbackPhase, PermissionDecisionGate, projectToolRecords, recordAssistantChunk, restoreToolRecords, sessionRestoreSnapshotMatches, sessionRowsForLatestResponse, sessionsWithConfirmedNewChat, sha256Hex, snapshotReplyMatches, submitPermissionDecision, toolEventKey, toolFailureNotice, type AssistantStreamBuffer, type ChatEntry, type Choice, type Envelope, type PermissionBinding, type PermissionPhase, type PendingSessionRestore, type RecycledSessionSummary, type SavedSessionSummary, type ScopedToolRecord, type WebToolRecord } from './protocol'
 
 type ChatItem = ChatEntry
 
@@ -278,7 +278,9 @@ function submitTurnText(text: string, showUser: boolean, restoreTarget?: string)
   assistantStreams.clear()
   if (showUser) appendChat({
     id: `${requestId}-user`, role: 'user', content: text,
-    keepOnSnapshot: text.startsWith('/'), sessionId: sessionId.value, requestId,
+    // 普通用户回显也参与 request_id 快照对齐；快照会按请求身份去重。
+    // 否则早先的本地 slash 错误卡会被后续快照里的普通问答排到前面。
+    keepOnSnapshot: true, sessionId: sessionId.value, requestId,
   })
   if (!send({ type: 'turn.submit', request_id: requestId, text })) {
     busy.value = false
@@ -672,9 +674,7 @@ async function handleEvent(event: Envelope, receivedAt: number) {
               statusText.value = '最终回复缺少有效长度元数据；无法确认完整性。'
             }
           } else {
-            statusText.value = turnHadToolError.value || endReason === 'completed_with_tool_errors'
-              ? '回复完成，但本轮有工具失败；请核实工具记录与实际状态。'
-              : '回复完成。'
+            statusText.value = completedTurnStatus(turnHadToolError.value || endReason === 'completed_with_tool_errors')
           }
         } else if (endReason === 'command_completed') {
           statusText.value = '命令已完成。'
@@ -795,9 +795,7 @@ async function handleEvent(event: Envelope, receivedAt: number) {
       } else if (!complete) {
         statusText.value = '最终回复缺少有效身份或完整性信息；无法确认内容完整，请重新连接读取会话快照。'
       } else {
-        statusText.value = turnHadToolError.value
-        ? '回复完成，但本轮有工具失败；请核实工具记录与实际状态。'
-        : '回复完成。'
+        statusText.value = completedTurnStatus(turnHadToolError.value)
       }
       break
     }
@@ -973,6 +971,7 @@ async function handleEvent(event: Envelope, receivedAt: number) {
         id: `error-${event.seq}`, role: 'error',
         content: `${String(payload.code)}${payload.message ? `：${String(payload.message)}` : ''}`,
         keepOnSnapshot: event.type === 'command.error', sessionId: event.session_id ?? sessionId.value,
+        requestId: event.request_id,
       })
       const failedRestore = pendingSessionRestore.value
       if (failedRestore && failedRestore.requestId === event.request_id) {
