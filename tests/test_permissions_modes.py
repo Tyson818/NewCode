@@ -81,13 +81,52 @@ def test_shell_query_prefixes_are_not_classified_as_low_risk(tmp_path, command):
     ) is RiskLevel.MEDIUM
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'curl -s -L --max-time 20 https://example.com',
+        'curl -s --max-time 20 "https://wttr.in/Hong+Kong?format=%l:+%c+%t+%f+%h+%w+%p"',
+    ],
+)
+def test_url_text_does_not_trigger_shell_command_name_risk(tmp_path, command):
+    request = request_for(tmp_path, "run_command", {"command": command}, PermissionMode.DEFAULT)
+    assert assess_request_risk(request) is RiskLevel.MEDIUM
+    decision = decision_for_risk(PermissionMode.DEFAULT, RiskLevel.MEDIUM, request)
+    assert decision.decision is PermissionDecisionValue.REQUIRE_CONFIRMATION
+
+
+def test_risk_scan_does_not_strip_shell_command_after_unquoted_url_operator(tmp_path):
+    command = "curl https://example.com?query=ok&shutdown /s"
+    request = request_for(tmp_path, "run_command", {"command": command}, PermissionMode.DEFAULT)
+    assert assess_request_risk(request) is RiskLevel.HIGH
+    assert decision_for_risk(PermissionMode.DEFAULT, RiskLevel.HIGH, request).decision is PermissionDecisionValue.DENY
+
+
 def test_risk_assessment_marks_general_commands_medium(tmp_path):
     assert assess_request_risk(
         request_for(tmp_path, "run_command", {"command": "python build.py"}, PermissionMode.DEFAULT)
     ) is RiskLevel.MEDIUM
 
 
-@pytest.mark.parametrize("command", ["rm -rf build", "git status; rm -rf build"])
+def test_get_date_format_switch_is_not_misclassified_as_format_command(tmp_path):
+    request = request_for(
+        tmp_path,
+        "run_command",
+        {"command": 'powershell.exe -NoProfile -Command "Get-Date -Format yyyy-MM-dd"'},
+        PermissionMode.DEFAULT,
+    )
+    assert assess_request_risk(request) is RiskLevel.MEDIUM
+    assert decision_for_risk(PermissionMode.DEFAULT, RiskLevel.MEDIUM, request).decision is PermissionDecisionValue.REQUIRE_CONFIRMATION
+
+
+@pytest.mark.parametrize("command", ["format C:", 'powershell.exe -Command "format C:"'])
+def test_actual_format_command_remains_high_risk(tmp_path, command):
+    request = request_for(tmp_path, "run_command", {"command": command}, PermissionMode.DEFAULT)
+    assert assess_request_risk(request) is RiskLevel.HIGH
+    assert decision_for_risk(PermissionMode.DEFAULT, RiskLevel.HIGH, request).decision is PermissionDecisionValue.DENY
+
+
+@pytest.mark.parametrize("command", ["rm -rf build", "git status; rm -rf build", "shutdown /s"])
 def test_risk_assessment_marks_high_risk_commands_high(tmp_path, command):
     assert assess_request_risk(
         request_for(tmp_path, "run_command", {"command": command}, PermissionMode.DEFAULT)
