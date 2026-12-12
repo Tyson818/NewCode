@@ -63,7 +63,8 @@ const mode = ref('未知')
 const busy = ref(false)
 const cancelRequested = ref(false)
 const activeRequestId = ref<string | null>(null)
-const statusText = ref('请输入启动终端显示的访问令牌，然后连接。')
+const initialStatus = '请输入启动终端显示的访问令牌，然后连接。'
+const statusText = ref(initialStatus)
 const chat = ref<ChatItem[]>([])
 const historyTruncated = ref(false)
 const liveTools = ref<ScopedToolRecord[]>([])
@@ -1092,20 +1093,23 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="page-shell">
-      <WorkbenchHeader :connection="connection" :mode="mode" :session-id="sessionId"
-        :busy="showRequestBusyPrompt"
+  <main class="page-shell" :class="{ 'history-visible': historyOpen, 'initial-connect': !sessionId && connection !== 'connected' }">
+    <WorkbenchHeader :connection="connection" :mode="mode" :session-id="sessionId"
+      :title="visibleSessions.find(item => item.session_id === sessionId)?.title || '新聊天'"
+      :busy="showRequestBusyPrompt" @disconnect="disconnect"
       :cancel-requested="cancelRequested" :tools-open="toolsOpen" :has-permission="!!pendingPermission"
       :permission-open="permissionOpen" :history-open="historyOpen" @toggle-history="historyOpen = !historyOpen"
       @toggle-tools="toolsOpen = !toolsOpen"
       @toggle-permission="openOrClosePermission" />
 
     <section v-if="connection !== 'connected'" class="connect-card">
-      <div><h2>连接本机 NewCode</h2><p>从启动服务的终端复制访问令牌。令牌仅保存在当前页面内存，刷新后需重新输入。</p></div>
+      <div><span class="brand-mark" aria-hidden="true">N</span><h2>连接本机 NewCode</h2>
+        <p>从启动终端复制访问令牌。令牌仅保存在当前页面，刷新后需重新输入。</p></div>
       <div class="connect-row">
         <el-input v-model="tokenDraft" type="password" show-password autocomplete="off" placeholder="粘贴启动终端显示的令牌" @keyup.enter="connect" />
         <el-button type="primary" :disabled="!canConnect" @click="connect">连接</el-button>
       </div>
+      <p v-if="!sessionId && conversationStatus !== initialStatus" role="status">{{ conversationStatus }}</p>
     </section>
 
     <div class="workspace-grid" :class="{ 'has-tools': toolsOpen, 'has-permission': !!pendingPermission, 'has-history': historyOpen }">
@@ -1126,11 +1130,11 @@ onBeforeUnmount(() => {
         @trash="trashSession" @open-trash="refreshTrashList" @restore="restoreRecycledSession"
         @delete-one="deleteRecycledSession" @delete-many="deleteRecycledSessions" @empty-trash="emptyRecycleBin" />
       <section class="conversation panel">
-        <div class="panel-heading"><div><h2>对话</h2><p>{{ conversationStatus }}</p></div><el-button v-if="connection === 'connected'" plain @click="disconnect">断开</el-button></div>
         <ChatTranscript :chat="chat" :history-truncated="historyTruncated" :session-id="sessionId" />
         <ComposerBox v-model="input" :connected="connection === 'connected'" :busy="busy" :show-busy-label="showRequestBusyPrompt"
           :stopping="cancelRequested" :can-stop="canStop" :can-submit="canSubmit"
           :session-switching="!!pendingSessionRestore || !!sessionSwitchRequestId || !!pendingNewChat" @submit="sendTurn" @stop="stopTurn" />
+        <div class="turn-status" role="status">{{ conversationStatus }}</div>
       </section>
 
       <aside v-if="toolsOpen || pendingPermission" class="side-column" aria-label="工具与权限">

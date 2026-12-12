@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Top } from '@element-plus/icons-vue'
 import { ref } from 'vue'
 import { composerPrimaryLabel, shouldSendComposer, shouldShowStopButton } from '../protocol'
 
@@ -16,12 +17,20 @@ function onKeydown(event: KeyboardEvent) {
 
 <template>
   <div class="composer" @keydown="onKeydown" @compositionstart="composing = true" @compositionend="composing = false">
-    <el-input v-model="input" type="textarea" :rows="3" maxlength="16000" show-word-limit
+    <el-input v-model="input" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" maxlength="16000" resize="none"
       :disabled="!connected || (busy && !sessionSwitching)" :readonly="busy && sessionSwitching"
-      aria-label="消息" placeholder="描述任务，或输入 /help、/status、/compact 等命令" />
-    <div class="composer-actions"><span>Enter 发送 · Shift+Enter 换行</span><div class="composer-control-buttons">
-      <span class="stop-button-slot"><el-button v-if="shouldShowStopButton(busy, sessionSwitching)" type="danger" plain :disabled="!canStop" @click="$emit('stop')">{{ stopping ? '等待停止确认' : '停止当前请求' }}</el-button></span>
-      <el-button class="composer-send-button" type="primary" :disabled="!canSubmit || composing" @click="!composing && $emit('submit')">{{ composerPrimaryLabel(busy, showBusyLabel, sessionSwitching, stopping) }}</el-button>
-    </div></div>
+      aria-label="消息" placeholder="描述任务，或输入 /help 查看命令" />
+    <div class="composer-actions">
+      <span class="key-hint">Enter 发送 <span>·</span> Shift+Enter 换行</span>
+      <span v-if="input.length" class="word-count">{{ input.length }} / 16000</span>
+      <button v-if="shouldShowStopButton(busy, sessionSwitching)" class="composer-button stop-button" type="button"
+        :disabled="!canStop" :aria-label="stopping ? '等待停止确认' : '停止当前请求'"
+        :title="stopping ? '等待停止确认' : '停止当前请求'" @click="$emit('stop')">
+        <span class="stop-square"></span>
+      </button>
+      <button v-else class="composer-button composer-send-button" type="button" :disabled="!canSubmit || composing"
+        :aria-label="composerPrimaryLabel(busy, showBusyLabel, sessionSwitching, stopping)" title="发送"
+        @click="!composing && $emit('submit')"><el-icon><Top /></el-icon></button>
+    </div>
   </div>
 </template>

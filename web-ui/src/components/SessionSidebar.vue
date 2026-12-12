@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { EditPen, Refresh, Delete, Back } from '@element-plus/icons-vue'
 import { computed, ref, watch } from 'vue'
 import type { RecycledSessionSummary, SavedSessionSummary } from '../protocol'
 import { formatSessionTime } from './sessionTime'
@@ -227,11 +228,10 @@ function onDragEnd() {
 <template>
   <aside v-if="open" id="session-sidebar" class="session-sidebar panel" aria-label="历史会话">
     <div class="session-sidebar-heading">
-      <div><h2>{{ view === 'sessions' ? '历史会话' : '回收站' }}</h2><p>{{ view === 'sessions' ? '仅显示当前工作区可恢复的会话' : '删除的会话仍保存在当前工作区' }}</p></div>
+      <div><h2>{{ view === 'sessions' ? '历史会话' : '回收站' }}</h2></div>
       <div class="session-sidebar-actions">
-        <span v-if="view === 'sessions'" class="session-refreshing muted" role="status"></span>
-        <el-button v-if="view === 'sessions'" link :disabled="!connected || manualRefreshPending" aria-label="刷新会话列表" @click="$emit('refresh')">刷新</el-button>
-        <el-button v-else link :disabled="!connected || trashLoading" aria-label="刷新回收站" @click="$emit('openTrash')">刷新</el-button>
+        <el-button v-if="view === 'sessions'" link :disabled="!connected || manualRefreshPending" aria-label="刷新会话列表" @click="$emit('refresh')" title="刷新"><el-icon><Refresh /></el-icon></el-button>
+        <el-button v-else link :disabled="!connected || trashLoading" aria-label="刷新回收站" @click="$emit('openTrash')" title="刷新"><el-icon><Refresh /></el-icon></el-button>
         <el-button class="session-sidebar-close mobile-panel-close" link aria-label="收起历史会话" @click="$emit('toggle')">收起</el-button>
       </div>
     </div>
@@ -242,10 +242,10 @@ function onDragEnd() {
       <p v-else-if="view === 'trash' && trashError" class="session-list-error" role="alert">{{ trashError }}</p>
     </div>
     <el-button v-if="view === 'sessions'" class="new-chat-button" type="primary" :disabled="newChatDisabled || newChatPending"
-      @click="$emit('newChat')">＋ 新聊天</el-button>
+      @click="$emit('newChat')"><el-icon><EditPen /></el-icon>新聊天</el-button>
     <div class="session-sidebar-tabs">
-      <el-button v-if="view === 'sessions'" link :disabled="!connected || mutationBusy" @click="view = 'trash'; emit('openTrash')">回收站</el-button>
-      <el-button v-else link @click="view = 'sessions'">返回历史会话</el-button>
+      <el-button v-if="view === 'sessions'" link :disabled="!connected || mutationBusy" @click="view = 'trash'; emit('openTrash')"><el-icon><Delete /></el-icon>回收站</el-button>
+      <el-button v-else link @click="view = 'sessions'"><el-icon><Back /></el-icon>返回历史会话</el-button>
     </div>
 
     <template v-if="view === 'sessions'">
@@ -262,7 +262,6 @@ function onDragEnd() {
             :title="item.session_id" @click="selectSession(item.session_id)">
             <span class="session-list-title">{{ item.title }}</span>
             <span class="session-list-meta"><time :datetime="item.updated_at">{{ formatSessionTime(item.updated_at) }}</time><span>{{ item.message_count }} 条消息</span></span>
-            <span class="session-restoring" aria-hidden="true">&nbsp;</span>
           </button>
           <div class="session-row-menu-anchor" @click.stop @pointerdown.stop @dragstart.stop.prevent>
             <button class="session-more-button" type="button" aria-haspopup="menu"
