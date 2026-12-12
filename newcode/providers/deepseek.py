@@ -4,6 +4,8 @@ import json
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
+from urllib.parse import urlsplit
 from html import unescape
 from typing import Any
 
@@ -67,6 +69,30 @@ class DeepSeekProvider:
 
             client = OpenAI(api_key=api_key, base_url=config.base_url)
         self.client = client
+
+    def search_web(self, question: str) -> dict[str, Any]:
+        """单独发起 Flash 对话，让响应保留服务端搜索证据。"""
+        endpoint = urlsplit(self.config.base_url)
+        if (endpoint.scheme != "https" or endpoint.netloc != "api.deepseek.com"
+                or endpoint.path.rstrip("/") not in {"", "/v1"} or endpoint.query or endpoint.fragment):
+            raise ProviderError("当前配置并非 DeepSeek 官方搜索端点。")
+        client = self.client.with_options(max_retries=0, timeout=45.0)
+        response = client.chat.completions.create(
+            model="deepseek-flash",
+            messages=[
+                {"role": "system", "content": (
+                    f"应用本地日期：{datetime.now().astimezone().isoformat(timespec='minutes')}。"
+                    "请针对公开问题实际搜索。仅依据搜到的来源用中文简要回答并附引用。"
+                    "活动查询优先采用主办方原文。将活动举办日期、时间和地点单独列出，只使用来源正文或摘要明确说明的活动日期；没有举办日期证据时写未核实。绝不能以文章发布日期或搜索结果日期推断活动举办日期。"
+                )},
+                {"role": "user", "content": question},
+            ],
+            tools=[{"type": "deepseek_web_search"}],
+            extra_body={"thinking": {"type": "disabled"}},
+            max_tokens=1600,
+            stream=False,
+        )
+        return response if isinstance(response, dict) else response.model_dump()
 
     def stream_chat(
         self,

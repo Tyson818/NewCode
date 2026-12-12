@@ -146,6 +146,13 @@ def create_cli_application(
     api_key = factory("resolve_api_key", resolve_api_key)(config.api_key_env)
     provider = factory("provider", DeepSeekProvider)(config=config, api_key=api_key)
     registry = factory("registry", create_default_registry)()
+    from newcode.tools.weather import WeatherTool
+
+    registry.register(WeatherTool(), read_only=True, do_visible=True)
+    from newcode.tools.web_search import DeepSeekSearchTool
+
+    if callable(search_web := getattr(provider, "search_web", None)):
+        registry.register(DeepSeekSearchTool(search_web), read_only=True, do_visible=True)
     tool_context = factory("tool_context", ToolContext)(
         workspace_root=Path(config.workspace_root),
         default_timeout_seconds=config.tool_timeout_seconds,

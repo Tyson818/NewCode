@@ -8,7 +8,7 @@ from pathlib import Path
 import platform
 from typing import Any
 
-from newcode.agent.collector import StreamingTurnCollector
+from newcode.agent.collector import AgentTurnResult, StreamingTurnCollector
 from newcode.agent.config import AgentLoopConfig, StopReason
 from newcode.agent.events import (
     AgentEvent,
@@ -40,6 +40,11 @@ from newcode.session import ChatMessage, ChatSession
 from newcode.tools.executor import execute_tool_call, make_failure_result
 from newcode.tools.registry import ToolRegistry, create_default_registry
 from newcode.tools.types import ToolCall, ToolContext, ToolResult
+from newcode.tools.web_search import (
+    SEARCH_TOOL, DeepSeekSearchTool, contextual_search_question, make_search_call,
+    prior_public_search, public_search_input, search_question, search_reply,
+)
+from newcode.tools.weather import ASK_LOCATION, WEATHER_TOOL, make_weather_call, weather_reply, weather_request
 from newcode.skills.discovery import SkillDiscovery
 from newcode.skills.policy import visible_tool_names
 from newcode.skills.state import ActiveSkillState
@@ -192,6 +197,20 @@ class AgentLoop:
             return
 
         previous_count = len(self.session.messages)
+        previous = self.session.messages[-2:]
+        weather = None
+        if self.registry.get(WEATHER_TOOL) is not None:
+            followup = len(previous) == 2 and [message.role for message in previous] == ["user", "assistant"]
+            weather = weather_request(
+                user_input,
+                previous[0].content if followup else None,
+                previous[1].content if followup else None,
+            )
+        search_available = isinstance(self.registry.get(SEARCH_TOOL), DeepSeekSearchTool)
+        search_input = public_search_input(user_input) if search_available else None
+        search_history = prior_public_search(self.session.messages) if search_input is not None else None
+        search = search_question(search_input, search_history) if search_input is not None else None
+        application_tool = weather is not None or search is not None
         self.session.add_user_message(user_input)
         if len(self.session.messages) > previous_count:
             self._emit_hook(HookEvent.USER_MESSAGE_RECEIVED, mode, {
@@ -231,94 +250,109 @@ class AgentLoop:
             self._publish_subagent_policy(mode)
             self._deliver_subagent_notifications()
 
-            collector = StreamingTurnCollector()
-            try:
-                if self.context_manager is not None:
-                    self.context_manager.prepare(self._generate_summary)
-                self._emit_hook(HookEvent.BEFORE_MODEL_REQUEST, mode)
-                injections = self.hook_actions.consume_prompt_injections() if self.hook_actions is not None else ()
-                if _is_cancelled(cancel_flag):
-                    yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型请求。", iteration=iteration)
+            if weather is not None:
+                location, day = weather
+                if not location:
+                    self.session.add_assistant_message(ASK_LOCATION)
+                    yield AgentFinalAnswer(ASK_LOCATION)
                     return
-                provider_events = self.provider.stream_chat(
-                    self._provider_messages(mode, iteration, injections),
-                    tools=self.registry.to_openai_tools(self._visible_tool_names(mode)),
-                    allow_tool_calls=True,
-                )
-            except ProviderError as exc:
-                yield AgentStopped(
-                    StopReason.PROVIDER_ERROR,
-                    str(exc),
-                    iteration=iteration,
-                )
-                return
-
-            def active_provider_events():
-                events = iter(provider_events)
-                while not _is_cancelled(cancel_flag):
-                    event = next(events, None)
-                    if event is None or _is_cancelled(cancel_flag):
+                turn_result = AgentTurnResult(tool_calls=[make_weather_call(location, day)])
+                finish_reason = None
+            elif search is not None:
+                turn_result = AgentTurnResult(tool_calls=[make_search_call(contextual_search_question(search, search_history))])
+                finish_reason = None
+            else:
+                collector = StreamingTurnCollector()
+                try:
+                    if self.context_manager is not None:
+                        self.context_manager.prepare(self._generate_summary)
+                    self._emit_hook(HookEvent.BEFORE_MODEL_REQUEST, mode)
+                    injections = self.hook_actions.consume_prompt_injections() if self.hook_actions is not None else ()
+                    if _is_cancelled(cancel_flag):
+                        yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型请求。", iteration=iteration)
                         return
-                    yield event
+                    provider_events = self.provider.stream_chat(
+                        self._provider_messages(mode, iteration, injections),
+                        tools=self.registry.to_openai_tools(self._visible_tool_names(mode) - (
+                                {WEATHER_TOOL} if search_input is not None and iteration == 1
+                                else {WEATHER_TOOL, SEARCH_TOOL}
+                            )),
+                        allow_tool_calls=True,
+                    )
+                except ProviderError as exc:
+                    yield AgentStopped(
+                        StopReason.PROVIDER_ERROR,
+                        str(exc),
+                        iteration=iteration,
+                    )
+                    return
 
-            collected = collector.consume(active_provider_events())
-            try:
-                while not _is_cancelled(cancel_flag):
-                    event = next(collected, None)
-                    if event is None or _is_cancelled(cancel_flag):
-                        break
-                    yield event
-            finally:
-                collected.close()
-                close = getattr(provider_events, "close", None)
-                if callable(close):
-                    close()
+                def active_provider_events():
+                    events = iter(provider_events)
+                    while not _is_cancelled(cancel_flag):
+                        event = next(events, None)
+                        if event is None or _is_cancelled(cancel_flag):
+                            return
+                        yield event
 
-            if _is_cancelled(cancel_flag):
-                yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型回复。", iteration=iteration)
-                return
-            turn_result = collector.result
+                collected = collector.consume(active_provider_events())
+                try:
+                    while not _is_cancelled(cancel_flag):
+                        event = next(collected, None)
+                        if event is None or _is_cancelled(cancel_flag):
+                            break
+                        yield event
+                finally:
+                    collected.close()
+                    close = getattr(provider_events, "close", None)
+                    if callable(close):
+                        close()
 
-            if turn_result.provider_error is not None:
-                yield AgentStopped(
-                    StopReason.PROVIDER_ERROR,
-                    str(turn_result.provider_error),
-                    iteration=iteration,
-                )
-                return
+                if _is_cancelled(cancel_flag):
+                    yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型回复。", iteration=iteration)
+                    return
+                turn_result = collector.result
 
-            finish_reason = turn_result.finish_reason
-            if finish_reason == "length":
-                yield AgentStopped(
-                    StopReason.PROVIDER_OUTPUT_TRUNCATED,
-                    "模型输出达到长度限制，当前内容不视为完整回复。",
-                    iteration=iteration,
-                    finish_reason=finish_reason,
-                )
-                return
-            if finish_reason == "content_filter":
-                yield AgentStopped(
-                    StopReason.PROVIDER_CONTENT_FILTERED,
-                    "模型服务因内容策略结束了本次响应。",
-                    iteration=iteration,
-                    finish_reason=finish_reason,
-                )
-                return
-            if finish_reason not in {None, "stop", "tool_calls"}:
-                yield AgentStopped(
-                    StopReason.PROVIDER_FINISH_REASON_UNSUPPORTED,
-                    "模型服务返回了当前客户端不能安全处理的结束原因。",
-                    iteration=iteration,
-                    finish_reason=finish_reason[:64],
-                )
-                return
-            self._emit_hook(HookEvent.AFTER_MODEL_RESPONSE, mode)
-            if _is_cancelled(cancel_flag):
-                yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型回复。", iteration=iteration)
-                return
+                if turn_result.provider_error is not None:
+                    yield AgentStopped(
+                        StopReason.PROVIDER_ERROR,
+                        str(turn_result.provider_error),
+                        iteration=iteration,
+                    )
+                    return
 
-            if self.context_manager is not None:
-                self.context_manager.record_usage(turn_result.usage)
+                finish_reason = turn_result.finish_reason
+                if finish_reason == "length":
+                    yield AgentStopped(
+                        StopReason.PROVIDER_OUTPUT_TRUNCATED,
+                        "模型输出达到长度限制，当前内容不视为完整回复。",
+                        iteration=iteration,
+                        finish_reason=finish_reason,
+                    )
+                    return
+                if finish_reason == "content_filter":
+                    yield AgentStopped(
+                        StopReason.PROVIDER_CONTENT_FILTERED,
+                        "模型服务因内容策略结束了本次响应。",
+                        iteration=iteration,
+                        finish_reason=finish_reason,
+                    )
+                    return
+                if finish_reason not in {None, "stop", "tool_calls"}:
+                    yield AgentStopped(
+                        StopReason.PROVIDER_FINISH_REASON_UNSUPPORTED,
+                        "模型服务返回了当前客户端不能安全处理的结束原因。",
+                        iteration=iteration,
+                        finish_reason=finish_reason[:64],
+                    )
+                    return
+                self._emit_hook(HookEvent.AFTER_MODEL_RESPONSE, mode)
+                if _is_cancelled(cancel_flag):
+                    yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消模型回复。", iteration=iteration)
+                    return
+
+                if self.context_manager is not None:
+                    self.context_manager.record_usage(turn_result.usage)
 
             if not turn_result.tool_calls:
                 if finish_reason == "tool_calls":
@@ -350,6 +384,20 @@ class AgentLoop:
                         pass
                 return
 
+            model_search = not application_tool and any(
+                call.name == SEARCH_TOOL for call in turn_result.tool_calls
+            )
+            if model_search and search_input is not None and iteration == 1:
+                if len(turn_result.tool_calls) != 1:
+                    reply = "联网查询需要单独执行。请把公开查询和其他操作分开提出。"
+                    self.session.add_assistant_message(reply)
+                    yield AgentFinalAnswer(reply)
+                    return
+                # 不采用模型提供的参数，避免把本地内容带入外部请求。
+                prepared = make_search_call(contextual_search_question(search_input, search_history))
+                turn_result.tool_calls = [replace(prepared, id=turn_result.tool_calls[0].id)]
+                application_tool = True
+
             for tool_call in turn_result.tool_calls:
                 yield AgentToolCallStarted(tool_call, iteration=iteration)
 
@@ -357,6 +405,11 @@ class AgentLoop:
                 turn_result.tool_calls,
                 mode,
             )
+            if not application_tool:
+                disallowed_tool_call = disallowed_tool_call or next(
+                    (call for call in turn_result.tool_calls if call.name in {WEATHER_TOOL, SEARCH_TOOL} and self.registry.get(call.name) is not None),
+                    None,
+                )
             if disallowed_tool_call is not None:
                 result = self._make_disallowed_tool_result(
                     disallowed_tool_call,
@@ -371,6 +424,12 @@ class AgentLoop:
                     iteration=iteration,
                     details=result.error.details if result.error else {},
                 )
+                if application_tool:
+                    reply = ("当前模式或工具策略不允许查询天气。" if weather is not None
+                             else "当前模式或工具策略不允许联网搜索。")
+                    self.session.add_assistant_message(reply)
+                    yield AgentFinalAnswer(reply)
+                    return
                 yield AgentStopped(
                     StopReason.DISALLOWED_TOOL_CALL,
                     "当前模式不允许执行该工具。",
@@ -458,6 +517,9 @@ class AgentLoop:
                 if _is_cancelled(cancel_flag):
                     continue
 
+                if application_tool:
+                    continue
+
                 if result.error and result.error.code == "unknown_tool":
                     consecutive_unknown_tools += 1
                     if (
@@ -484,6 +546,12 @@ class AgentLoop:
 
             if _is_cancelled(cancel_flag):
                 yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消，本轮不会继续执行工具。", iteration=iteration)
+                return
+            if application_tool:
+                result = execution_records[0].result
+                reply = weather_reply(weather[0], result) if weather is not None else search_reply(result)
+                self.session.add_assistant_message(reply)
+                yield AgentFinalAnswer(reply)
                 return
 
         yield AgentStopped(

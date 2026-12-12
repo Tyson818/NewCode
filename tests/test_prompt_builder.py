@@ -116,6 +116,12 @@ def test_stable_prompt_reinforces_tool_usage_rules():
     assert "工具失败后要根据结构化错误调整" in stable_prompt.content
     assert "只有对应工具结果明确显示 ok=true" in stable_prompt.content
     assert "不得根据工具调用、用户要求或此前口头承诺推断操作成功" in stable_prompt.content
+    assert "用户询问需要实时信息的问题" in stable_prompt.content
+    assert "无需在聊天中再次询问用户是否要用工具" in stable_prompt.content
+    assert "如需授权，使用现有 Permission 确认流程" in stable_prompt.content
+    assert "收到 permission_denied 后，立即停止该项被拒绝的操作" in stable_prompt.content
+    assert "不得改用其他 shell、命令、参数或工具重试同一目标" in stable_prompt.content
+    assert "彼此独立、未被拒绝的用户请求，可继续处理" in stable_prompt.content
 
 
 def test_stable_prompt_contains_permission_system_reminder():
@@ -124,8 +130,8 @@ def test_stable_prompt_contains_permission_system_reminder():
     assert "Permission System" in stable_prompt.content
     assert "权限检查" in stable_prompt.content
     assert "权限被拒绝" in stable_prompt.content
-    assert "调整策略" in stable_prompt.content
-    assert "更安全的操作" in stable_prompt.content
+    assert "不是换一种执行方式重试的许可" in stable_prompt.content
+    assert "应保留拒绝结果并说明原因" in stable_prompt.content
     assert "Prompt 只做提醒" in stable_prompt.content
     assert "真正的安全边界" in stable_prompt.content
 

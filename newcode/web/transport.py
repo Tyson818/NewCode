@@ -636,6 +636,10 @@ class WebConversationRuntime:
             value = request.normalized_args.get(key)
             if isinstance(value, str):
                 operation[key] = value
+        if request.tool_name == "deepseek_web_search":
+            question = request.original_args.get("question")
+            if isinstance(question, str):
+                operation["公开查询"] = question
         try:
             content = json.dumps(operation, ensure_ascii=False, separators=(",", ":"))
         except (TypeError, ValueError):
