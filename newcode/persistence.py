@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -29,6 +29,9 @@ SESSION_ID_PATTERN = re.compile(r"^\d{8}-\d{6}-[a-z0-9]{4}$")
 MAX_CREATE_ATTEMPTS = 16
 STALE_SESSION_AGE = timedelta(days=30)
 TIME_SPAN_REMINDER_AGE = timedelta(hours=24)
+WEBHOOK_RECEIPT_TTL = timedelta(days=30)
+MAX_WEBHOOK_RECEIPTS = 128
+MAX_WEBHOOK_RECEIPT_BYTES = 8 * 1024
 MAX_SESSION_TITLE_CHARS = 64
 SESSION_INDEX_VERSION = 1
 MAX_SESSION_INDEX_ENTRIES = 100_000
@@ -135,6 +138,13 @@ class SessionArchive:
     ) -> None:
         """安全重写本会话快照；仅接受此前创建过的合法 ID。"""
 
+        with self._workspace_state_lock(self._ensure_root()):
+            self._checkpoint_locked(session, now=now)
+
+    def _checkpoint_locked(
+        self, session: ChatSession, *, now: datetime | None,
+        webhook_receipts: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         if not session.session_id or not is_valid_session_id(session.session_id):
             raise SessionArchiveError("session_archive_failed")
         updated = _as_utc(now)
@@ -156,16 +166,205 @@ class SessionArchive:
         title_override = previous_metadata.get("title_override")
         if isinstance(title_override, str) and title_override.strip():
             new_metadata["title_override"] = title_override
+        if webhook_receipts is None:
+            webhook_receipts = previous_metadata.get("webhook_receipts")
+        if webhook_receipts:
+            new_metadata["webhook_receipts"] = webhook_receipts
         records = [new_metadata]
         records.extend(_message_record(message, self.sensitive_values) for message in session.messages)
-        temporary = path.with_name(f".{path.name}.tmp")
+        self._atomic_replace_records(path, records)
+
+    def _webhook_archives(self, root: Path) -> Iterator[tuple[Path, dict[str, Any]]]:
+        """在工作区锁内扫描活动与回收站归档，移动会话不能绕过去重。"""
+
+        for directory in (root, self._trash_root(root, create=False)):
+            if directory is None:
+                continue
+            for path in directory.iterdir():
+                if path.suffix != ".jsonl" or not is_valid_session_id(path.stem):
+                    continue
+                if not _is_safe_regular_file(path, directory):
+                    raise SessionArchiveError("session_archive_failed")
+                metadata, foreign = _read_metadata_for_scan(path, path.stem, self.workspace_root)
+                if foreign and directory == root:
+                    continue
+                if metadata is None:
+                    raise SessionArchiveError("session_archive_failed")
+                yield path, metadata
+
+    def _live_webhook_receipts(
+        self, root: Path, now: datetime,
+    ) -> dict[str, tuple[str, dict[str, Any]]]:
+        live = {}
+        for path, metadata in self._webhook_archives(root):
+            for key, receipt in metadata.get("webhook_receipts", {}).items():
+                if not _receipt_is_live(receipt, now):
+                    continue
+                if key in live:
+                    raise SessionArchiveError("session_archive_failed")
+                live[key] = (path.stem, receipt)
+        return live
+
+    def find_webhook_receipt(
+        self, key_hash: str, *, now: datetime | None = None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        root = self._safe_existing_root()
+        if root is None:
+            return None
+        with self._workspace_state_lock(root):
+            return self._live_webhook_receipts(root, _as_utc(now)).get(key_hash)
+
+    def reserve_webhook_receipt(
+        self, session: ChatSession, key_hash: str, receipt: dict[str, Any], *, now: datetime | None = None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """原子登记 running 收据；已有有效 key 返回其原收据，不覆盖。"""
+
+        if not session.session_id or not is_valid_session_id(session.session_id):
+            raise SessionArchiveError("session_archive_failed")
+        if not _valid_webhook_receipt(key_hash, receipt) or receipt.get("status") != "running":
+            raise SessionArchiveError("session_archive_failed")
+        root = self._ensure_root()
+        with self._workspace_state_lock(root):
+            live = self._live_webhook_receipts(root, _as_utc(now))
+            prior = live.get(key_hash)
+            if prior is not None:
+                return prior
+            if len(live) >= MAX_WEBHOOK_RECEIPTS:
+                raise SessionArchiveError("webhook_receipt_capacity")
+            path = self._path_for_id(session.session_id, root)
+            if not _is_safe_regular_file(path, root):
+                raise SessionArchiveError("session_archive_failed")
+            metadata = _read_metadata(path, session.session_id, self.workspace_root)
+            if metadata is None:
+                raise SessionArchiveError("session_archive_failed")
+            receipts = _validated_receipts(metadata.get("webhook_receipts", {}))
+            current = _as_utc(now)
+            receipts = {
+                stored_key: stored_receipt for stored_key, stored_receipt in receipts.items()
+                if _receipt_is_live(stored_receipt, current)
+            }
+            receipts[key_hash] = dict(receipt)
+            self._replace_metadata(path, session.session_id, metadata, receipts, now=now)
+            return None
+
+    def complete_webhook_receipt(
+        self, session: ChatSession, key_hash: str, response: dict[str, Any], *, now: datetime | None = None,
+    ) -> None:
+        """将最终 transcript 与 completed receipt 在同一次原子 checkpoint 发布。"""
+
+        with self._workspace_state_lock(self._ensure_root()):
+            receipts = self._receipts_for_session(session.session_id)
+            receipt = receipts.get(key_hash)
+            if receipt is None or receipt.get("status") not in {"running", "outcome_unknown"}:
+                raise SessionArchiveError("session_archive_failed")
+            completed = dict(receipt)
+            completed.update({"status": "completed", "updated_at": _as_utc(now).isoformat(), "response": response})
+            if not _valid_webhook_receipt(key_hash, completed):
+                raise SessionArchiveError("session_archive_failed")
+            receipts[key_hash] = completed
+            self._checkpoint_locked(session, now=now, webhook_receipts=receipts)
+
+    def remove_webhook_receipt(self, session_id: str, key_hash: str) -> None:
+        """仅用于 AgentLoop 尚未接收请求时撤销 reservation。"""
+
+        with self._workspace_state_lock(self._ensure_root()):
+            receipts = self._receipts_for_session(session_id)
+            receipt = receipts.get(key_hash)
+            if receipt is None:
+                return
+            if receipt.get("status") != "running":
+                raise SessionArchiveError("session_archive_failed")
+            receipts.pop(key_hash, None)
+            root = self._safe_existing_root()
+            if root is None:
+                raise SessionArchiveError("session_archive_failed")
+            path = self._path_for_id(session_id, root)
+            metadata = _read_metadata(path, session_id, self.workspace_root)
+            if metadata is None:
+                raise SessionArchiveError("session_archive_failed")
+            self._replace_metadata(path, session_id, metadata, receipts)
+
+    def mark_webhook_outcome_unknown(self, session_id: str, key_hash: str, *, now: datetime | None = None) -> None:
+        """原子标记未知结果，保留已有对话记录并禁止后续自动重放。"""
+
+        with self._workspace_state_lock(self._ensure_root()):
+            receipts = self._receipts_for_session(session_id)
+            receipt = receipts.get(key_hash)
+            if receipt is None or receipt.get("status") == "completed":
+                return
+            updated = dict(receipt)
+            updated.update({"status": "outcome_unknown", "updated_at": _as_utc(now).isoformat()})
+            updated.pop("response", None)
+            receipts[key_hash] = updated
+            root = self._safe_existing_root()
+            if root is None:
+                raise SessionArchiveError("session_archive_failed")
+            path = self._path_for_id(session_id, root)
+            metadata = _read_metadata(path, session_id, self.workspace_root)
+            if metadata is None:
+                raise SessionArchiveError("session_archive_failed")
+            self._replace_metadata(path, session_id, metadata, receipts, now=now)
+
+    def recover_running_webhook_receipts(self) -> None:
+        """服务启动时将遗留 running 收据改为 outcome_unknown，不重放业务操作。"""
+
+        root = self._safe_existing_root()
+        if root is None:
+            return
+        with self._workspace_state_lock(root):
+            for path, metadata in self._webhook_archives(root):
+                session_id = path.stem
+                receipts = _validated_receipts(metadata.get("webhook_receipts", {}))
+                changed = False
+                for key_hash, receipt in tuple(receipts.items()):
+                    if receipt.get("status") == "running":
+                        replacement = dict(receipt)
+                        replacement.update({"status": "outcome_unknown", "updated_at": datetime.now(timezone.utc).isoformat()})
+                        receipts[key_hash] = replacement
+                        changed = True
+                if changed:
+                    self._replace_metadata(path, session_id, metadata, receipts)
+
+    def _receipts_for_session(self, session_id: str) -> dict[str, dict[str, Any]]:
+        if not is_valid_session_id(session_id):
+            raise SessionArchiveError("session_archive_failed")
+        root = self._safe_existing_root()
+        if root is None:
+            raise SessionArchiveError("session_archive_failed")
+        path = self._path_for_id(session_id, root)
+        metadata = _read_metadata(path, session_id, self.workspace_root)
+        if metadata is None:
+            raise SessionArchiveError("session_archive_failed")
+        return _validated_receipts(metadata.get("webhook_receipts", {}))
+
+    def _replace_metadata(
+        self, path: Path, session_id: str, metadata: dict[str, Any], receipts: dict[str, dict[str, Any]], *, now: datetime | None = None,
+    ) -> None:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            raise SessionArchiveError("session_archive_failed") from exc
+        if not lines or _parse_metadata(lines[0], session_id, self.workspace_root) is None:
+            raise SessionArchiveError("session_archive_failed")
+        updated = dict(metadata)
+        updated["updated_at"] = _as_utc(now).isoformat()
+        updated["webhook_receipts"] = receipts
+        self._atomic_replace_records(path, [updated, *lines[1:]])
+
+    def _atomic_replace_records(self, path: Path, records: Iterable[dict[str, Any] | str]) -> None:
+        root = path.parent.resolve(strict=False)
+        if not _is_safe_regular_file(path, root):
+            raise SessionArchiveError("session_archive_failed")
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
         try:
             if temporary.exists() or temporary.is_symlink():
                 raise SessionArchiveError("session_archive_failed")
             with temporary.open("x", encoding="utf-8", newline="\n") as file:
                 for record in records:
-                    file.write(_encode_line(record))
-            if not _is_safe_regular_file(path, root):
+                    file.write(_encode_line(record) if isinstance(record, dict) else str(record) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
+            if not _is_safe_regular_file(path, root) or not _is_safe_regular_file(temporary, root):
                 raise SessionArchiveError("session_archive_failed")
             temporary.replace(path)
         except SessionArchiveError:
@@ -286,7 +485,15 @@ class SessionArchive:
         root = self._safe_existing_root()
         if root is None:
             return SessionCleanupResult(())
-        current = _as_utc(now)
+        try:
+            with self._workspace_state_lock(root):
+                return self._cleanup_stale_locked(root, active_session_id, _as_utc(now))
+        except SessionArchiveError:
+            return SessionCleanupResult((), ("session_archive_failed",))
+
+    def _cleanup_stale_locked(
+        self, root: Path, active_session_id: str | None, current: datetime,
+    ) -> SessionCleanupResult:
         removed: list[str] = []
         errors: list[str] = []
         try:
@@ -309,7 +516,7 @@ class SessionArchive:
                 continue
             metadata = _parse_metadata(first_line, session_id, self.workspace_root)
             updated = _parse_time(metadata.get("updated_at")) if metadata else None
-            if updated is None or current - updated <= STALE_SESSION_AGE:
+            if updated is None or current - updated <= STALE_SESSION_AGE or _has_live_webhook_receipt(metadata, current):
                 continue
             try:
                 entry.unlink()
@@ -467,6 +674,11 @@ class SessionArchive:
                     continue
                 path = trash_root / f"{session_id}.jsonl"
                 if not _is_safe_regular_file(path, trash_root):
+                    results.append(SessionMutationResult(session_id, False, "session_archive_failed"))
+                    continue
+                # 永久删除不能使同一投递再次触发工具，未决收据需离线核对。
+                metadata = _read_metadata(path, session_id, self.workspace_root)
+                if metadata is None or _has_live_webhook_receipt(metadata, _as_utc(None)):
                     results.append(SessionMutationResult(session_id, False, "session_archive_failed"))
                     continue
                 previous_order = list(state["order"])
@@ -753,7 +965,7 @@ class SessionArchive:
 
     def _metadata(
         self, session_id: str, updated: datetime, *, created_at: datetime | None = None,
-    ) -> dict[str, str | int]:
+    ) -> dict[str, Any]:
         timestamp = updated.isoformat()
         return {
             "record_type": "metadata",
@@ -886,7 +1098,92 @@ def _parse_metadata(line: str, session_id: str, workspace: Path) -> dict[str, An
         or _parse_time(value.get("updated_at")) is None
     ):
         return None
+    receipts = value.get("webhook_receipts", {})
+    if not isinstance(receipts, dict) or _validated_receipts(receipts) != receipts:
+        return None
     return value
+
+
+def _read_metadata(path: Path, session_id: str, workspace: Path) -> dict[str, Any] | None:
+    if not _is_safe_regular_file(path, path.parent):
+        return None
+    try:
+        with path.open(encoding="utf-8") as file:
+            first_line = file.readline()
+    except (OSError, UnicodeError):
+        return None
+    return _parse_metadata(first_line, session_id, workspace)
+
+
+def _read_metadata_for_scan(path: Path, session_id: str, workspace: Path) -> tuple[dict[str, Any] | None, bool]:
+    """扫描共享用户 sessions 根时忽略可识别的其他 workspace 归档。"""
+
+    try:
+        with path.open(encoding="utf-8") as file:
+            first_line = file.readline()
+        raw = json.loads(first_line)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None, False
+    if (
+        isinstance(raw, dict)
+        and raw.get("record_type") == "metadata"
+        and raw.get("version") == SESSION_FORMAT_VERSION
+        and raw.get("session_id") == session_id
+        and isinstance(raw.get("workspace_fingerprint"), str)
+        and raw["workspace_fingerprint"] != workspace_fingerprint(workspace)
+    ):
+        return None, True
+    return _parse_metadata(first_line, session_id, workspace), False
+
+
+def _valid_webhook_receipt(key_hash: str, receipt: Any) -> bool:
+    if not re.fullmatch(r"[0-9a-f]{64}", key_hash or "") or not isinstance(receipt, dict):
+        return False
+    allowed = {"body_digest", "status", "request_id", "updated_at", "response"}
+    if set(receipt) - allowed or not {"body_digest", "status", "request_id", "updated_at"}.issubset(receipt):
+        return False
+    if not isinstance(receipt.get("body_digest"), str) or not re.fullmatch(r"[0-9a-f]{64}", receipt["body_digest"]):
+        return False
+    if receipt.get("status") not in ("running", "completed", "outcome_unknown"):
+        return False
+    if not isinstance(receipt.get("request_id"), str) or not re.fullmatch(r"[a-f0-9]{32}", receipt["request_id"]):
+        return False
+    if _parse_time(receipt.get("updated_at")) is None:
+        return False
+    response = receipt.get("response")
+    if receipt.get("status") == "completed":
+        if not isinstance(response, dict) or set(response) != {"request_id", "status", "answer"}:
+            return False
+        if response.get("request_id") != receipt["request_id"] or response.get("status") != "completed":
+            return False
+        if not isinstance(response.get("answer"), str) or len(response["answer"]) > 4096:
+            return False
+    elif response is not None:
+        return False
+    try:
+        return len(_encode_line({"receipt": receipt, "key_hash": key_hash}).encode("utf-8")) <= MAX_WEBHOOK_RECEIPT_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+def _validated_receipts(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict) or len(value) > MAX_WEBHOOK_RECEIPTS:
+        return {}
+    valid: dict[str, dict[str, Any]] = {}
+    for key_hash, receipt in value.items():
+        if not isinstance(key_hash, str) or not _valid_webhook_receipt(key_hash, receipt):
+            return {}
+        valid[key_hash] = dict(receipt)
+    return valid
+
+
+def _receipt_is_live(receipt: dict[str, Any], now: datetime) -> bool:
+    updated = _parse_time(receipt.get("updated_at"))
+    return receipt["status"] != "completed" or updated is None or now - updated <= WEBHOOK_RECEIPT_TTL
+
+
+def _has_live_webhook_receipt(metadata: dict[str, Any], now: datetime) -> bool:
+    return any(_receipt_is_live(receipt, now) for receipt in metadata.get("webhook_receipts", {}).values())
 
 
 def _parse_message_record(line: str) -> ChatMessage | None:

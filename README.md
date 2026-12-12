@@ -38,6 +38,49 @@ Pop-Location
 
 打开终端显示的本机地址（默认 `http://127.0.0.1:8765`），在页面输入同一终端显示的访问令牌。使用 `--web-port` 可指定其他本机端口。Python 安装提供 Web 服务和 WebSocket 协议支持，网页静态文件由上述构建步骤生成。
 
+### 本机 Webhook
+
+Web 服务默认关闭 Webhook。启动前在当前 PowerShell 中设置独立密钥，先将占位符替换为随机生成的私密值。调用端和服务端需要使用同一个密钥。模型仍使用 `DEEPSEEK_API_KEY`。
+
+```powershell
+$env:NEWCODE_WEBHOOK_SECRET = "<your-random-webhook-secret>"
+.\.venv\Scripts\newcode.exe --web --config .\config.yaml
+```
+
+在已设置相同环境变量的另一个终端运行以下 Python 示例。请求只接受 `input` 字段，最多 8,000 个字符、64 KiB，禁止 slash 命令和退出命令。签名使用实际发送的 UTF-8 字节。
+
+```python
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import time
+import urllib.request
+
+path = "/api/webhook/v1/turn"
+body = json.dumps({"input": "请简要说明 Python 列表的用途。"}, ensure_ascii=False).encode("utf-8")
+key = secrets.token_hex(16)  # 同一次投递重试时复用此值和原始正文
+timestamp = str(int(time.time()))
+nonce = secrets.token_hex(16)
+signed = "POST" + path + timestamp + nonce + key + hashlib.sha256(body).hexdigest()
+secret = os.environ["NEWCODE_WEBHOOK_SECRET"].encode("utf-8")
+signature = hmac.new(secret, signed.encode("ascii"), hashlib.sha256).hexdigest()
+request = urllib.request.Request("http://127.0.0.1:8765" + path, data=body, headers={
+    "Content-Type": "application/json",
+    "Idempotency-Key": key,
+    "X-NewCode-Timestamp": timestamp,
+    "X-NewCode-Nonce": nonce,
+    "X-NewCode-Signature": signature,
+})
+with urllib.request.urlopen(request, timeout=70) as response:
+    print(json.load(response))
+```
+
+Webhook 与网页共享当前会话和执行占用。请求使用独立的非交互权限，需人工确认的操作会被拒绝。时间戳允许偏差 300 秒。重试时保留幂等键和原始正文，重新生成时间戳、nonce 和签名。相同键搭配不同正文会返回 409。忙碌时返回 `session_busy`，执行超过 60 秒会请求取消并返回 504。遇到 `webhook_outcome_unknown` 时先核对会话与工具结果，换键可能导致重复执行。
+
+每个工作区最多保留 128 条有效收据。已完成的响应缓存 30 天，未决收据持续保留。移入回收站后仍会去重，带有效收据的会话暂时无法永久删除。原始开发和验收资料见 [Webhook 文档](docs/webhook/spec.md)。
+
 ## 主要功能
 
 - **基础工具：** `read_file`、`write_file`、`replace_in_file`、`find_files`、`search_code` 和 `run_command`。工具经 AgentLoop 调度；文件访问受 workspace 路径检查约束，带副作用的调用还受 Plan/Do 与 Permission gate 约束。

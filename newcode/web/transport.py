@@ -274,6 +274,16 @@ class WebConversationRuntime:
                 return False
             return True
 
+    def submit_webhook(self, request_id: str, text: str, session: Any, permission_manager: Any) -> bool:
+        """直到 HTTP 处理完成收据写入前，阻止下一轮修改当前会话。"""
+        with self._lock:
+            if self.application.components.get("session") is not session:
+                return False
+            if not self.submit(request_id, text, permission_manager=permission_manager):
+                return False
+            self._session_operation = True
+            return True
+
     def cancel(self, request_id: str | None, *, acknowledge: bool = False) -> bool:
         with self._lock:
             if not request_id or request_id != self._active_request or self._active_cancel is None:
@@ -442,6 +452,9 @@ class WebConversationRuntime:
             output_bytes = getattr(self._local, "output_bytes", 0)
             finish_reason = getattr(self._local, "finish_reason", None)
             output_sha256 = getattr(self._local, "output_sha256", None)
+            if getattr(self._local, "permission_manager_override", None) is not None:
+                self._local.permission_manager_override = None
+                self.application.components["active_permission_manager"] = self.application.components["permission_manager"]
             self._busy = False
             self._active_request = None
             self._active_cancel = None

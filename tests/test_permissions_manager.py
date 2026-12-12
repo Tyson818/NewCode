@@ -3,7 +3,7 @@ from __future__ import annotations
 from newcode.permissions.loader import PermissionRuleLoadError
 from newcode.permissions.manager import PermissionManager
 from newcode.permissions.rules import parse_permission_rules_document
-from newcode.permissions.session import SessionPermissionRules
+from newcode.permissions.session import SessionPermissionRules, session_allow_scope_description
 from newcode.permissions.types import (
     ConfirmationResult,
     ConfirmationScope,
@@ -547,3 +547,71 @@ def test_manager_confirmer_is_not_called_for_explicit_deny(tmp_path):
     assert decision.decision is PermissionDecisionValue.DENY
     assert decision.layer is PermissionLayer.PROJECT_RULES
     assert confirmer.calls == []
+
+
+def test_session_allow_run_command_scope_is_exact_command_not_directory_or_task(tmp_path):
+    confirmer = FakeConfirmer(
+        ConfirmationResult(True, ConfirmationScope.SESSION, "allow this session")
+    )
+    manager = PermissionManager(mode=PermissionMode.DEFAULT, confirmer=confirmer)
+    context = ToolContext(workspace_root=tmp_path)
+
+    first = manager.check(tool_call("run_command", {"command": "python --version"}), context)
+    same = manager.check(tool_call("run_command", {"command": "python --version"}), context)
+    other = manager.check(tool_call("run_command", {"command": "python -m pytest"}), context)
+
+    assert first.decision is PermissionDecisionValue.ALLOW
+    assert same.layer is PermissionLayer.SESSION_RULES
+    assert other.layer is PermissionLayer.HITL_CONFIRMATION
+    assert len(confirmer.calls) == 2
+
+
+def test_session_allow_file_scope_is_path_only_not_content(tmp_path):
+    confirmer = FakeConfirmer(
+        ConfirmationResult(True, ConfirmationScope.SESSION, "allow this session")
+    )
+    manager = PermissionManager(mode=PermissionMode.DEFAULT, confirmer=confirmer)
+    context = ToolContext(workspace_root=tmp_path)
+
+    first = manager.check(
+        tool_call("write_file", {"path": "src/app.py", "content": "first"}), context
+    )
+    same_path = manager.check(
+        tool_call("write_file", {"path": "src/app.py", "content": "different"}), context
+    )
+    other_path = manager.check(
+        tool_call("write_file", {"path": "src/other.py", "content": "first"}), context
+    )
+
+    assert first.decision is PermissionDecisionValue.ALLOW
+    assert same_path.layer is PermissionLayer.SESSION_RULES
+    assert other_path.layer is PermissionLayer.HITL_CONFIRMATION
+    assert len(confirmer.calls) == 2
+
+
+def test_session_scope_explanation_discloses_unmatched_file_content_and_mcp_arguments():
+    from pathlib import Path
+    from newcode.permissions.types import PermissionRequest
+
+    file_request = PermissionRequest(
+        tool_name="replace_in_file",
+        original_args={"path": "src/app.py", "old_text": "one", "new_text": "two"},
+        normalized_args={"relative_path": "src/app.py"},
+        workspace_root=Path.cwd(),
+        mode=PermissionMode.DEFAULT,
+    )
+    mcp_request = PermissionRequest(
+        tool_name="mcp__demo__write",
+        original_args={"value": "one"},
+        normalized_args={"mcp_server": "demo", "mcp_tool": "write", "mcp_arguments": {"value": "one"}},
+        workspace_root=Path.cwd(),
+        mode=PermissionMode.DEFAULT,
+    )
+
+    file_scope = session_allow_scope_description(file_request)
+    mcp_scope = session_allow_scope_description(mcp_request)
+    assert "相对路径" in file_scope
+    assert "替换内容等其他参数不参与匹配" in file_scope
+    assert "不是目录或任务级授权" in file_scope
+    assert "demo" in mcp_scope and "write" in mcp_scope
+    assert "调用参数不参与匹配" in mcp_scope

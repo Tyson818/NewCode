@@ -1,14 +1,15 @@
-"""Local FastAPI, WebSocket, and static frontend entry point."""
+"""本机 FastAPI、WebSocket、静态前端与独立 Webhook 入口。"""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import asyncio
 import json
+import os
 from pathlib import Path
 import stat
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from starlette.staticfiles import StaticFiles
 
@@ -19,6 +20,7 @@ from newcode.web.protocol import (
 )
 from newcode.web.security import new_access_token, token_matches, valid_web_origin
 from newcode.web.transport import WebConversationRuntime
+from newcode.web.webhook import WEBHOOK_PATH, WebhookService
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -43,10 +45,18 @@ def create_web_app(
     if not isinstance(token, str) or len(token) < 16:
         raise ValueError("web_token_invalid")
     runtime = WebConversationRuntime(application)
+    webhook = WebhookService(application, runtime, os.environ.get("NEWCODE_WEBHOOK_SECRET"))
     connection_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(_app):
+        archive = application.components.get("session_archive")
+        if webhook.authenticator is not None and archive is not None:
+            try:
+                archive.recover_running_webhook_receipts()
+            except Exception:
+                # 不能因坏收据重放请求；此服务保持可用但 Webhook fail closed。
+                webhook.authenticator = None
         runtime.start()
         yield
         stopped = await asyncio.to_thread(runtime.shutdown, 1.0)
@@ -59,6 +69,7 @@ def create_web_app(
     app.state.runtime = runtime
     app.state.access_token = token
     app.state.port = port
+    app.state.webhook = webhook
 
     @app.middleware("http")
     async def check_http_host_origin(request, call_next):
@@ -78,6 +89,14 @@ def create_web_app(
     async def websocket_requires_upgrade():
         # 防止 SPA fallback 把普通 HTTP GET /ws 误当成页面；WS 路由仍独立匹配。
         return JSONResponse({"code": "web_message_invalid"}, status_code=426)
+
+    @app.post(WEBHOOK_PATH)
+    async def webhook_turn(request: Request):
+        return await webhook.handle(request)
+
+    @app.api_route("/api/webhook/{unmatched:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    async def webhook_path_not_found(_request: Request, unmatched: str):
+        return JSONResponse({"status": "rejected", "error": "webhook_path_not_found"}, status_code=404)
 
     frontend_dist = _validated_frontend_dist(_FRONTEND_DIST)
     if frontend_dist is None:

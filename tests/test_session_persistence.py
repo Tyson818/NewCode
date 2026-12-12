@@ -465,3 +465,112 @@ def test_cleanup_skips_symbolic_links(tmp_path: Path):
 
     assert link.exists()
     assert target.read_text(encoding="utf-8") == "keep"
+
+
+def test_webhook_receipts_recover_and_complete_atomically_with_session(tmp_path: Path):
+    archive = _archive(tmp_path)
+    session = ChatSession()
+    session_id = archive.create(session, now=NOW, suffix_factory=lambda: "a1z9")
+    key_hash = "a" * 64
+    digest = "b" * 64
+    receipt = {
+        "body_digest": digest,
+        "status": "running",
+        "request_id": "c" * 32,
+        "updated_at": NOW.isoformat(),
+    }
+    assert archive.reserve_webhook_receipt(session, key_hash, receipt, now=NOW) is None
+
+    restarted = _archive(tmp_path)
+    assert restarted.find_webhook_receipt(key_hash, now=NOW)[1]["status"] == "running"
+    restarted.recover_running_webhook_receipts()
+    assert restarted.find_webhook_receipt(key_hash, now=NOW)[1]["status"] == "outcome_unknown"
+
+    session.add_user_message("webhook input")
+    session.add_assistant_message("safe result")
+    response = {"request_id": "c" * 32, "status": "completed", "answer": "safe result"}
+    restarted.complete_webhook_receipt(session, key_hash, response, now=NOW)
+    reopened = _archive(tmp_path)
+    stored_session, stored = reopened.find_webhook_receipt(key_hash, now=NOW)
+    assert stored_session == session_id
+    assert stored["status"] == "completed" and stored["response"] == response
+    restored = reopened.restore(session_id, now=NOW)
+    assert [message.content for message in restored.session.messages] == ["webhook input", "safe result"]
+
+
+def test_webhook_receipt_conflict_and_retention_are_fail_closed(tmp_path: Path):
+    archive = _archive(tmp_path)
+    session = ChatSession()
+    archive.create(session, now=NOW, suffix_factory=lambda: "a1z9")
+    key_hash = "d" * 64
+    receipt = {
+        "body_digest": "e" * 64,
+        "status": "running",
+        "request_id": "f" * 32,
+        "updated_at": NOW.isoformat(),
+    }
+    assert archive.reserve_webhook_receipt(session, key_hash, receipt, now=NOW) is None
+    replacement = {**receipt, "body_digest": "1" * 64, "request_id": "2" * 32}
+    prior = archive.reserve_webhook_receipt(session, key_hash, replacement, now=NOW)
+    assert prior is not None and prior[1]["body_digest"] == "e" * 64
+    archive.mark_webhook_outcome_unknown(session.session_id, key_hash, now=NOW)
+    assert archive.find_webhook_receipt(key_hash, now=NOW + timedelta(days=90))[1]["status"] == "outcome_unknown"
+
+
+def test_completed_webhook_receipt_expires_after_thirty_days(tmp_path: Path):
+    archive = _archive(tmp_path)
+    session = ChatSession()
+    archive.create(session, now=NOW, suffix_factory=lambda: "cdef")
+    key_hash = "9" * 64
+    receipt = {
+        "body_digest": "8" * 64, "status": "running", "request_id": "7" * 32,
+        "updated_at": NOW.isoformat(),
+    }
+    archive.reserve_webhook_receipt(session, key_hash, receipt, now=NOW)
+    archive.complete_webhook_receipt(
+        session, key_hash,
+        {"request_id": "7" * 32, "status": "completed", "answer": "result"}, now=NOW,
+    )
+    assert archive.find_webhook_receipt(key_hash, now=NOW + timedelta(days=29)) is not None
+    assert archive.find_webhook_receipt(key_hash, now=NOW + timedelta(days=31)) is None
+
+
+def test_session_cleanup_preserves_unknown_webhook_receipt(tmp_path: Path):
+    archive = _archive(tmp_path)
+    session = ChatSession()
+    old_time = NOW - timedelta(days=31)
+    session_id = archive.create(session, now=old_time, suffix_factory=lambda: "d00d")
+    key_hash = "6" * 64
+    archive.reserve_webhook_receipt(session, key_hash, {
+        "body_digest": "5" * 64, "status": "running", "request_id": "4" * 32,
+        "updated_at": old_time.isoformat(),
+    }, now=old_time)
+    archive.mark_webhook_outcome_unknown(session_id, key_hash, now=old_time)
+
+    result = archive.cleanup_stale(now=NOW)
+
+    assert session_id not in result.removed_session_ids
+    assert archive.find_webhook_receipt(key_hash, now=NOW + timedelta(days=365)) is not None
+
+
+def test_webhook_receipt_scan_is_workspace_scoped_under_shared_user_root(tmp_path: Path):
+    workspace_a = tmp_path / "workspace-a"
+    workspace_b = tmp_path / "workspace-b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    sessions_root = tmp_path / "home" / ".newcode" / "sessions"
+    archive_a = SessionArchive(workspace_a, sessions_root=sessions_root)
+    archive_b = SessionArchive(workspace_b, sessions_root=sessions_root)
+    session_a, session_b = ChatSession(), ChatSession()
+    archive_a.create(session_a, now=NOW, suffix_factory=lambda: "aaaa")
+    archive_b.create(session_b, now=NOW, suffix_factory=lambda: "bbbb")
+    key_hash = "3" * 64
+    archive_a.reserve_webhook_receipt(session_a, key_hash, {
+        "body_digest": "2" * 64, "status": "running", "request_id": "1" * 32,
+        "updated_at": NOW.isoformat(),
+    }, now=NOW)
+
+    found = archive_a.find_webhook_receipt(key_hash, now=NOW)
+
+    assert found is not None and found[0] == session_a.session_id
+    assert archive_b.find_webhook_receipt(key_hash, now=NOW) is None
