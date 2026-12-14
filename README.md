@@ -16,7 +16,9 @@ $env:DEEPSEEK_API_KEY = "<your-api-key>"
 .\.venv\Scripts\newcode.exe --config .\config.yaml
 ```
 
-请在当前 PowerShell 会话中设置自己的 key，不要将真实 key 写入仓库或配置文件。当前仓库的 `config.yaml` 指向 `https://api.deepseek.com`，并配置模型名 `deepseek-v4-pro`；这仅反映本地配置，项目没有可复核的真实服务请求记录，不能据此保证该服务或模型当前可用。启动后可输入例如：
+请在当前 PowerShell 会话中设置自己的 key，不要将真实 key 写入仓库或配置文件。仓库的 `config.yaml` 默认使用 `deepseek-v4-pro`。复现 SYE 6602 演示时，在启动前把配置中的模型行改为 `model: deepseek-flash`，保留 `base_url: https://api.deepseek.com` 和 `api_key_env: DEEPSEEK_API_KEY`。演示通过 OpenAI 兼容 SDK 直连 DeepSeek。使用独立配置副本时，CLI 和网页启动命令的 `--config` 都应指向该副本。
+
+启动后可输入例如：
 
 ```text
 请概述当前项目的目录结构，并指出 Python 程序入口。
@@ -26,7 +28,7 @@ $env:DEEPSEEK_API_KEY = "<your-api-key>"
 
 上面的安装命令同时安装 Uvicorn 和 WebSocket 后端 `wsproto`，无需单独安装 WebSocket 包。需要使用 `uv.lock` 的版本时，也可在项目根目录运行 `uv sync --locked`。
 
-首次使用网页界面时，在项目根目录构建前端（需要 Node.js 和 npm）：
+首次使用网页界面时，在项目根目录构建前端（建议使用 Node.js 22.12+ 和 npm）：
 
 ```powershell
 Push-Location web-ui
@@ -36,7 +38,7 @@ Pop-Location
 .\.venv\Scripts\newcode.exe --web --config .\config.yaml
 ```
 
-打开终端显示的本机地址（默认 `http://127.0.0.1:8765`），在页面输入同一终端显示的访问令牌。使用 `--web-port` 可指定其他本机端口。Python 安装提供 Web 服务和 WebSocket 协议支持，网页静态文件由上述构建步骤生成。
+打开终端显示的本机地址（默认 `http://127.0.0.1:8765`），在页面输入同一终端显示的访问令牌。使用 `--web-port` 可指定其他本机端口。Python 安装提供 Web 服务和 WebSocket 协议支持，网页静态文件由上述构建步骤生成。要演示下方 Webhook，先停止已启动的服务，再带密钥启动一次。调用示例在另一终端运行，并设置与服务相同的 `NEWCODE_WEBHOOK_SECRET`，无需网页访问令牌。
 
 ### 本机 Webhook
 

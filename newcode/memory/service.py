@@ -5,18 +5,27 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import json
+import logging
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from typing import Any
 
 from newcode.session import ChatMessage
 
-from .store import MemoryStore, MemoryStoreError, redact_memory_text
+from .store import MemoryStore, redact_memory_text
 from .types import MemoryCategory, MemoryScope
 
 
 MAX_QUEUE_SIZE = 8
 MAX_SNAPSHOT_CHARACTERS = 6_000
+_LOGGER = logging.getLogger(__name__)
+_CATEGORY_ALIASES = {
+    "preference": MemoryCategory.USER_PREFERENCE,
+    "user_preference": MemoryCategory.USER_PREFERENCE,
+    "correction_feedback": MemoryCategory.CORRECTION_FEEDBACK,
+    "project_knowledge": MemoryCategory.PROJECT_KNOWLEDGE,
+    "reference": MemoryCategory.REFERENCE,
+}
 
 
 @dataclass(frozen=True)
@@ -106,15 +115,21 @@ class MemoryService:
                 self._queue.task_done()
 
     def _process(self, snapshot: str) -> None:
-        request = MemoryGenerationRequest(prompt=_memory_prompt(snapshot))
+        stage = "generation"
         try:
+            request = MemoryGenerationRequest(prompt=_memory_prompt(snapshot))
             response = self.generator(request)
+            stage = "parse"
             decision = parse_memory_decision(response)
+            if decision.action == "ignore":
+                _LOGGER.info("memory_ignored")
+                return
+            stage = "save"
             apply_memory_decision(self.store, decision)
-        except (MemoryStoreError, ValueError, TypeError, json.JSONDecodeError):
-            return
+            _LOGGER.info("memory_saved")
         except Exception:
-            return
+            # 异常正文和堆栈可能包含模型输出、文件路径或凭据。
+            _LOGGER.warning("memory_%s_failed", stage)
 
 
 def build_memory_snapshot(
@@ -169,7 +184,8 @@ def parse_memory_decision(response: str) -> MemoryDecision:
         raise ValueError("memory_generation_failed")
     try:
         scope = MemoryScope(value["scope"])
-        category = MemoryCategory(value["category"])
+        raw_category = value["category"]
+        category = _CATEGORY_ALIASES.get(raw_category) or MemoryCategory(raw_category)
     except (TypeError, ValueError) as exc:
         raise ValueError("memory_generation_failed") from exc
     content = value.get("content")
@@ -210,8 +226,13 @@ def _memory_prompt(snapshot: str) -> str:
     return (
         "你是 NewCode 自动记忆去重器。只根据下列脱敏快照作出一次判断。"
         "不得调用工具、读取文件、访问网络或请求更多上下文。"
-        "只输出一个无 Markdown 包装的严格 JSON 对象："
-        "ignore 为 {\"action\":\"ignore\"}；其他动作为 create/update/merge，"
-        "必须给出 scope、category、content、tags，update/merge 另给 note_id。\n\n"
+        "以用户明确表达的长期偏好为准。助手声称已记住或已写入 AGENTS.md 不能证明已有记忆。"
+        "明确的长期个人偏好应创建 user 范围的用户偏好，除非有可核实的已有笔记。"
+        "只输出一个严格 JSON 对象，不加 Markdown、首尾空白或额外字段。"
+        "scope 只能为 user 或 project。category 只能为用户偏好、纠正反馈、项目知识、参考资料。"
+        "content 为非空字符串，tags 为字符串数组。按实际内容填写，示例："
+        '{"action":"create","scope":"user","category":"用户偏好","content":"偏好分点说明","tags":["表达"]}。'
+        "update 或 merge 使用相同字段并增加已有笔记的字符串 note_id，不得编造 ID。"
+        '无需保存时只输出 {"action":"ignore"}。\n\n'
         f"<snapshot>\n{snapshot}\n</snapshot>"
     )

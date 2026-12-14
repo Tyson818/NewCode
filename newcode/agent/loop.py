@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import replace
 import json
+import logging
 import re
 from pathlib import Path
 import platform
@@ -379,9 +380,10 @@ class AgentLoop:
                 )
                 if self.memory_service is not None:
                     try:
-                        self.memory_service.submit(self.session.messages)
+                        if not self.memory_service.submit(self.session.messages):
+                            logging.getLogger(__name__).warning("memory_submit_rejected")
                     except Exception:
-                        pass
+                        logging.getLogger(__name__).warning("memory_submit_failed")
                 return
 
             model_search = not application_tool and any(

@@ -101,6 +101,54 @@ def test_invalid_generation_response_writes_nothing(tmp_path: Path, response: st
     assert service.store.select_for_prompt() == ()
 
 
+def test_preference_survives_assistant_file_claim_and_english_category(tmp_path):
+    requests = []
+    def generate(request):
+        requests.append(request)
+        return _create_response().replace("用户偏好", "preference")
+
+    service = MemoryService(_store(tmp_path), generate)
+    try:
+        assert service.submit([ChatMessage("user", "请长期记住我偏好简洁输出"),
+                               ChatMessage("assistant", "已写入 AGENTS.md。")])
+        assert _wait(lambda: not service._queue.unfinished_tasks)
+        assert "不能证明已有记忆" in requests[0].prompt
+        assert "用户偏好、纠正反馈、项目知识、参考资料" in requests[0].prompt
+        note, = service.store.select_for_prompt()
+        assert (note.scope.value, note.category.value, note.content) == ("user", "用户偏好", "偏好简洁输出")
+    finally:
+        service.shutdown()
+
+
+@pytest.mark.parametrize("category", ["Preference", "preference ", "other", "用户", "preferences"])
+def test_unknown_category_is_rejected(category):
+    with pytest.raises(ValueError):
+        parse_memory_decision(_create_response().replace("用户偏好", category))
+
+
+@pytest.mark.parametrize("stage", ["generation", "parse", "save"])
+def test_background_failure_logs_only_stage(tmp_path, caplog, monkeypatch, stage):
+    def fail(*args, **kwargs):
+        raise RuntimeError("secret-value")
+
+    store = _store(tmp_path)
+    monkeypatch.setattr(store, "create", fail)
+    def generate(request):
+        if stage == "generation":
+            fail()
+        return "secret-value" if stage == "parse" else _create_response()
+
+    service = MemoryService(store, generate)
+    try:
+        assert service.submit(_messages())
+        assert _wait(lambda: not service._queue.unfinished_tasks)
+        assert f"memory_{stage}_failed" in caplog.messages
+        assert "secret-value" not in caplog.text
+        assert not store.select_for_prompt()
+    finally:
+        service.shutdown()
+
+
 def test_generator_exception_writes_nothing(tmp_path: Path):
     def fail(request):
         raise RuntimeError("remote secret-value failure")

@@ -81,6 +81,19 @@ def test_natural_final_answer_submits_once_after_final_event(tmp_path: Path):
     assert memory.calls[0][-1].content == "done"
 
 
+def test_preference_request_gets_memory_policy_and_background_submission(tmp_path: Path):
+    provider = Provider([[TextDelta("理解，会先给结论。")]])
+    memory = MemorySpy()
+    text = "请记住我的长期偏好，先给结论再展开。"
+    list(_loop(provider, tmp_path, memory).run(text))
+    system = provider.calls[0][0][0].content
+    assert "后台会评估、生成并保存记忆" in system
+    assert "不调用文件工具保存偏好" in system
+    assert "只有用户明确要求修改项目指令文件时，才可为此创建或修改 AGENTS.md" in system
+    assert "/memory user" in system
+    assert memory.calls[0][0].content == text
+
+
 def test_provider_error_and_cancellation_submit_nothing(tmp_path: Path):
     memory = MemorySpy()
     error_events = list(_loop(ErrorProvider(), tmp_path, memory).run("fail"))
