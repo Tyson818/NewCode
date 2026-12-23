@@ -66,18 +66,24 @@ class Binding:
         if load_binding(self.workspace, domain=self.domain, reading=self.reading) != self or (create and self.reading):
             raise ValueError("unsafe_scope")
         db = self.database
+        # 主路径逐段检查覆盖父目录。创建后重验，现存附属文件逐项检查。
+        reject_links(db, missing=True)
         for path in (db.parent.parent, db.parent):
-            reject_links(path, missing=True)
             if create and not path.exists():
                 try:
                     _mkdir_private(path)
                 except FileExistsError:
                     pass
-            reject_links(path)
+                reject_links(path)
             verify_private(path)
         for suffix in ("", "-journal", "-wal", "-shm"):
             path = db.with_name(db.name + suffix)
-            reject_links(path, missing=True)
+            # lstat 不把悬空链接误当作缺失。
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            reject_links(path, missing=bool(suffix))
             if path.exists():
                 if suffix in ("-wal", "-shm") or not path.is_file():
                     raise ValueError("unsafe_scope")

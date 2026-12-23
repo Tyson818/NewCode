@@ -16,13 +16,25 @@ def _summary(ref, path, root, before, after):
     relative = path.relative_to(root).as_posix()
     if (len(relative) > 512 or re.search(r"(?i)secret|passwd|password|token|credential|private|key|(?:^|/)\.", relative)
             or path.suffix.lower() not in {".py",".js",".ts",".md",".txt",".css",".html",".go",".rs"}):
-        return {}
+        return {"omission":"restricted"}
+
     def digest(text):
         return hmac.digest(key, text.encode("utf8"), "sha256")[:16].hex()
-    result = {"target": digest(relative)}
+    result = dict(target=digest(relative), representation="logical_utf8", digest="run_hmac_sha256_128",
+                  size="empty" if not after else "small" if len(after)<=1024 else
+                  "medium" if len(after)<=32768 else "large")
+    if before is None:
+        result["before_missing"] = "blind_write"
+    else:
+        result["replacements"] = 1
     for name, value in (("before", before), ("after", after)):
-        if value is not None and len(value) <= 32768 and not re.search(
-                r"(?i)authorization|private key|password|token|secret|api[_ -]?key|sk-", value):
+        if value is None:
+            continue
+        if len(value)>32768:
+            result[name+"_missing"] = "oversize"
+        elif re.search(r"(?i)authorization|private key|password|token|secret|api[_ -]?key|sk-",value):
+            result[name+"_missing"] = "restricted"
+        else:
             result[name] = digest(value)
             result[name + "_lines"] = value.count("\n") + int(bool(value) and not value.endswith("\n"))
     return result
@@ -79,6 +91,10 @@ def summary(command, code, stdout, stderr, lossy=False):
         text = stdout.strip()
         if stderr.strip() or not text:
             return result
+        if re.search(r"(?im)^=*[ ]*(?:no tests ran|collected 0 items)", text):
+            return dict(result, reason="empty_suite")
+        if "ERROR collecting" in text:
+            return dict(result, reason="collection_error")
         lines = [line.strip("= ") for line in text.splitlines()]
         pat = r"(\d{1,9} (?:passed|failed|skipped|errors?|xfailed|xpassed)(?:, \d{1,9} (?:passed|failed|skipped|errors?|xfailed|xpassed)){0,5}) in \d+(?:\.\d+)?s"
         match = re.fullmatch(pat, lines[-1])
@@ -97,6 +113,8 @@ def summary(command, code, stdout, stderr, lossy=False):
         if not match or text.count("Ran ") != 1:
             return result
         result["ran"] = int(match[1])
+        if not result["ran"]:
+            return dict(result, reason="empty_suite")
         for pair in match[3].split(", ") if match[3] else ():
             if not re.fullmatch(r"(?:failures|errors|skipped)=\d{1,9}", pair):
                 return result
@@ -107,12 +125,14 @@ def summary(command, code, stdout, stderr, lossy=False):
             result[key] = int(count)
         if sum(result.get(k, 0) for k in ("failed", "errors", "skipped")) > result["ran"]:
             return result
+        if match[2] == "FAILED" and not (result.get("failed") or result.get("errors")):
+            return result
         if match[2] == "OK":
             if result.get("failed") or result.get("errors") or result.get("skipped",0)>result["ran"]:
                 return result
             result["passed"] = result["ran"] - result.get("skipped",0)
     failed = result.get("failed") or result.get("errors")
-    if failed and code != 0:
+    if failed and code == 1:
         result.update(verification="reported_fail", reason="summary")
     elif not failed and code == 0:
         if result.get("passed"):

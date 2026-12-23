@@ -180,6 +180,11 @@ class Turn:
         if any(type(t) is not int or not 0 <= t < 2**63 for t in (timestamp, utc)):
             raise ValueError
         event_id = owner._new_id()
+        if owner.id_factory is uuid4 and owner.sink is not None:
+            # 同一流复用随机前缀，让 SQLite 唯一索引写入集中在邻近页。
+            # 低 96 位保留 UUID 的独立随机部分及版本位，不涉及用户标识。
+            mask = (1 << 96) - 1
+            event_id = UUID(int=(self.identity.trace_id.int & ~mask) | (event_id.int & mask))
         self._seq += 1
         event = TraceEvent(event_id, self.identity.trace_id, self._seq, kind, timestamp, utc, safe)
         if owner.receiver is not None and owner.receiver(event) is not True:
@@ -206,7 +211,7 @@ class Turn:
         if (not self._claimed or len(events) < 4 or len(events) != self._seq
                 or events[0].kind != "trace.open" or events[1].kind not in ("input.accepted","flow.begin")
                 or events[-1].kind != "trace.seal"
-                or events[-1].fields != {"expected": self._seq, "lost": 0}
+                or events[-1].fields["expected"] != self._seq or events[-1].fields["lost"] != 0
                 or len({e.event_id for e in events}) != len(events)):
             return "unknown"
         if any(e.seq != seq or e.trace_id != self.identity.trace_id
@@ -220,7 +225,8 @@ class Turn:
             if owner is None:
                 return
             try:
-                _emit(self, "trace.seal", None, expected=self._seq + 1, lost=self._lost)
+                _emit(self, "trace.seal", None, expected=self._seq + 1, lost=self._lost,
+                      capture_ns=self.capture_ns)
                 completeness = self._completeness()
                 status = "not_applicable"
                 if owner.sink is not None:

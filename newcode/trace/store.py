@@ -92,14 +92,14 @@ def _identity(item):
     i = item.identity
     return (i.scope_id.hex, i.trace_id.hex, i.session_ref.hex, i.generation, int(i.temporary_session),
             i.task_id.hex, i.run_id.hex, i.goal_rev, i.turn_id.hex, i.boundary,
-            json.dumps(i.constraints), i.constraint_coverage, item.opened_ns)
+            json.dumps(i.constraints) if i.constraints else "[]", i.constraint_coverage, item.opened_ns)
 
 
 def _row(item):
     e = item.event
     return (item.identity.scope_id.hex, e.trace_id.hex, e.seq, e.event_id.hex, e.kind, e.monotonic_ns,
             e.utc_ns, e.event_version, e.policy_version, json.dumps(dict(e.fields), sort_keys=True),
-            item.capture, json.dumps(sorted(v.hex for v in item.required)))
+            item.capture, json.dumps(sorted(v.hex for v in item.required)) if item.required else "[]")
 
 
 def _damage(db, key):
@@ -177,6 +177,21 @@ def _append(db, key, group, retention):
             ON CONFLICT(scope_id,turn_id) DO NOTHING""", (*identity, identity[-1] + retention.ttl))
         if not inserted.rowcount:
             return counts, group
+
+    # 常规批次由唯一约束直接判重，避免每个事件一次查询和 Python/SQLite 往返。
+    # 默认 ABORT 只撤销本条多值 INSERT，冲突时仍走逐项归属与幂等检查。
+    if (1 < len(group) <= 64 and all(not item.required and _identity(item) == identity
+                                      for item in group)):
+        values = ",".join(["(?,?,?,?,?,?,?,?,?,?,?,?)"] * len(group))
+        params = tuple(value for item in group for value in _row(item))
+        try:
+            db.execute("INSERT INTO events VALUES " + values, params)
+        except sqlite3.IntegrityError:
+            pass
+        else:
+            counts.inserted += len(group)
+            _project(db, key)
+            return counts, conflicts
 
     for item in group:
         if identity != _identity(item):

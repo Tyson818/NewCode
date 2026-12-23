@@ -1,5 +1,15 @@
 # T1 · Execution Trace & Observability 需求规格
 
+**交付状态**　D14–D24 已实现并完成本机回归，F01–F14 证据见 checklist。C35 的已知基线失败、Windows 符号链接权限和 tmux 环境缺口仍在。开关保持默认关闭，待独立审查。
+
+### T1.4 用户查询与取证口径
+
+T1.3 本地提交 `a558f4b`。在已授权工作区根、项目可导入的 Python 环境执行 `python -m newcode.trace status`、`python -m newcode.trace list`、`python -m newcode.trace show <trace_id>`。输出为 JSON。绑定项另需 `"read_origins":["cli"]` 等本机读取许可，停用采集不自动撤销显式读取权。未登记或无读取权时 status 无可见域。入口不接受自选路径、SQL 或模糊搜索。无 API Key 也可用。
+
+- status 按域显示可见状态计数、版本、保留天数、最近已提交事务中的时钟样本和近期辅助流 ID。进程损失量未知。list 最多返回最近 20 条可见前台流。show 接受 32 位小写十六进制 ID。非法或不可见的 ID 不回显。
+- show 分列本轮流完整性、执行结局、权限、工具实际进入、命令返回、文件逻辑摘要、用量覆盖、分币种已知估价、单调耗时及关联。observed_tool_entries 只计实际观测到的入口。缓存或二次拒绝要另看边界事件。request 数为观测到的 SDK 调用数。无报告或缺价时金额为空，显式报告的 0 方可作 0。
+- latest 关联列表各限 20 项，时间线最多 128 项并标明截断。汇总基于该流所有可见事件。task_times 仅为同域可见窗口，无整体完成或质量结论。手动压缩、后台记忆、团队激活分流。Webhook 只留状态。
+
 **T1.3 实施边界（基准 c6aaff7）**　默认关闭。真实请求按 SDK create 计，未报告字段保留未知，冲突不进入合计。累计 Token 与费用估计分开，币种不合并。不改变请求选项、压缩阈值及权限。后台工作和维护独立成流。不同来源分别显式许可，Webhook 只允许最小投递事实。盲写无前像，命令退出与外部自报测试摘要分列，未绑定快照不证明覆盖最终文件。后文旧阶段状态按历史记录保留。
 
 **T1.2 第二轮整改通过阶段性验收。** 本轮基线为 `codex/web-message-order` 的 `05e0c2eb5db65c7e2d6e7aa9ad9560f531d1f61b`。T1 整体验收未完成。技术细节见 [plan.md](plan.md)，实施拆分见 [task.md](task.md)，逐项取证见 [checklist.md](checklist.md)。

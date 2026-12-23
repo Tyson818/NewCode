@@ -1,7 +1,7 @@
 """入队与落库共用同一白名单。禁止泛化序列化业务对象。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
 from uuid import UUID
 
@@ -67,4 +67,6 @@ def freeze(item: Envelope, binding) -> Envelope:
     # 固定信封中最多 25 个 UUID、受限枚举及整数，给字段单独保留 1 KiB。
     if len(json.dumps(dict(fields))) > 1024:
         raise ValueError("oversize")
-    return replace(item, event=replace(e, fields=fields))
+    frozen = TraceEvent(e.event_id, e.trace_id, e.seq, e.kind, e.monotonic_ns, e.utc_ns,
+                        fields, e.event_version, e.policy_version)
+    return Envelope(item.instance, item.epoch, i, item.opened_ns, frozen, item.capture, item.required)

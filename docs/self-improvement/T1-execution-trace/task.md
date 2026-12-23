@@ -1,8 +1,12 @@
 # T1 · 后续开发任务
 
+**本轮状态**　D01–D24 的开发及验证执行完成。D24 使用清单允许的独立终端替代流程，基线失败和跳过仍保留在 C35，任务勾选不代表全平台通过。正式负载与开关回放结果见清单。
+
+**T1.4 执行记录**　D22 已落地，D23、D24 的交付证据与未核验项见 checklist。整体验收发现的多入口关停、辅助流、文件证据和持久化性能问题随本阶段修订。D01–D13 继承 T1.2 已提交实现，D14–D21 见 `a558f4b`。文中以往阶段状态按当时范围理解。
+
 **T1.3**　D14–D21 已接入，关联辅助逻辑集中于 `newcode/trace/flows.py`。在 D13 的独立写入器上复用 v1 契约，补充本机来源策略及白名单。下方 T1.2 的未实施说明仅描述当时状态。
 
-**T1.2 第二轮整改与定向验收通过。** D01–D13 的勾选仅代表相应开发任务。跨阶段验收以清单中的分项证据为准。D14–D24 尚未实施。适用 [需求](spec.md)、[方案](plan.md) 和 [验收清单](checklist.md)。文件均相对仓库根，列出的新路径是建议落点。每项只动列出的实现和对应测试，未证实有必要的相邻模块保持原样。
+**T1.2 第二轮整改与定向验收通过。** D01–D13 的勾选仅代表相应开发任务。跨阶段验收以清单中的分项证据为准。此段为 T1.2 时的阶段说明。适用 [需求](spec.md)、[方案](plan.md) 和 [验收清单](checklist.md)。文件均相对仓库根，列出的新路径是建议落点。每项只动列出的实现和对应测试，未证实有必要的相邻模块保持原样。
 
 P0 优先保障执行与安全，P1 也是 T1 交付前必做。顺序按依赖关系确定，后置 P0 仍需先完成其 P1 依赖。每项须先构造可重复失败或可独立断言的夹具，再接入最窄的观察点。每个 D 项按字段契约、正常路径、失败路径、回归逐步完成。验证命令为 `python -m pytest -q <该项列出的测试文件>`，例如 D06 运行 `python -m pytest -q tests/test_trace_execution.py tests/test_agent_scheduler.py tests/test_tools_executor.py`。D24 另按清单执行全量和交互测试。每阶段通过对应检查方可继续开放下一个范围，未达到整体验收前不默认开启。
 
@@ -59,7 +63,7 @@ P0 优先保障执行与安全，P1 也是 T1 交付前必做。顺序按依赖�
 
 **出口**　应用可安全启停，锁与队列故障不传入业务。完整性不能只凭最后一条事件或某次提交判断。
 
-**实施说明**　v1 是首个持久化版本。仅支持新建空库到 v1 的事务初始化，既有未知库不迁移。P3-02、P3-03、两轮 P3-01 已分别落实在冻结信封、统一字段契约、后台写入和工具解析占位类别。D13 在本机 CLI 上装配，Web 保持关闭，D18 再扩展来源。D15 的手动压缩维护流和 D22 的独立查看器仍未实施。
+**实施说明**　v1 是首个持久化版本。仅支持新建空库到 v1 的事务初始化，既有未知库不迁移。P3-02、P3-03、两轮 P3-01 已分别落实在冻结信封、统一字段契约、后台写入和工具解析占位类别。D13 在本机 CLI 上装配，Web 保持关闭，D18 再扩展来源。后续 D15 补齐手动压缩，D22 增加独立查看器。
 
 ## T1.3 · 补齐请求、证据与多入口
 
@@ -76,8 +80,8 @@ P0 优先保障执行与安全，P1 也是 T1 交付前必做。顺序按依赖�
 
 ## T1.4 · 本机查询与完整验收
 
-- [ ] **D22 · P1 · D12、D15–D21 · AC10、AC12、AC13**　新增 `newcode/trace/reader.py`、`__main__.py`、`tests/test_trace_reader.py`。实现固定 status/list/show。验证无密钥、无库、越界、坏库和到期数据，比较查询前后数据库与目录，检查未启动 Agent。
-- [ ] **D23 · P0 · D22 · AC01、AC11、AC12、AC14**　新增 `tests/test_trace_compatibility.py`、`tests/test_trace_performance.py`。同输入对照原行为、禁用及启用。测延迟分位、队列占用、追踪开销、提交延迟和关闭上限，复扫秘密哨兵。
-- [ ] **D24 · P0 · D23 · AC01–AC14**　新增 `tests/test_trace_e2e.py` 和仅供测试的 `tests/trace_demo.py`。提供临时目录、脚本化假 Provider 和 CLI 入口，执行定向、全量、tmux 对话与实际只读查询。按 [清单](checklist.md) 逐项记录证据与未覆盖面，失败项保持未完成。
+- [x] **D22 · P1 · D12、D15–D21 · AC10、AC12、AC13**　新增 `newcode/trace/reader.py`、`__main__.py`、`tests/test_trace_reader.py`。实现固定 status/list/show。验证无密钥、无库、越界、坏库和到期数据，比较查询前后数据库与目录，检查未启动 Agent。
+- [x] **D23 · P0 · D22 · AC01、AC11、AC12、AC14**　新增 `tests/test_trace_compatibility.py`、`tests/test_trace_performance.py`。同输入对照原行为、禁用及启用。测延迟分位、队列占用、追踪开销、提交延迟和关闭上限，复扫秘密哨兵。
+- [x] **D24 · P0 · D23 · AC01–AC14**　新增 `tests/test_trace_e2e.py` 和仅供测试的 `tests/trace_demo.py`。提供临时目录、脚本化假 Provider 和 CLI 入口，执行定向、全量、tmux 对话与实际只读查询。按 [清单](checklist.md) 逐项记录证据与未覆盖面，失败项保持未完成。
 
 **回归范围**　优先复用 `tests/test_agent_loop*.py`、`test_agent_scheduler.py`、`test_tools_*.py`、`test_deepseek_*.py`、`test_context_*.py`、`test_cli_*.py`、`test_web*.py`、`test_subagents_*.py`、`test_teams_*.py`。现有 `providers/base.py`、`agent/collector.py`、`agent/events.py`、`context/estimator.py`、`persistence.py`、`memory/store.py`、`commands/` 为兼容对照，预计无需改动。无新三方依赖、无 Web UI 改版。

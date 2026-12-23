@@ -52,6 +52,15 @@ def mark(state, **values):
     emit(turn, "boundary", state=state, **values)
 
 
+def shared(ticket):
+    turn, _, _ = usage.current()
+    if turn is not None:
+        if type(ticket) is Ticket and ticket.owner() is turn._owner:
+            mark("shared", link=ticket.link)
+        else:
+            mark("unbound")
+
+
 class _Anchor:
     session_id = None
 

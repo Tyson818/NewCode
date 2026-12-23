@@ -47,6 +47,7 @@ class ApplicationService:
         self._lock = RLock()
         self._cleanups: dict[str, tuple[int, Callable[[], object]]] = {}
         self._closed: set[str] = set()
+        self._trace_deadline: float | None = None
         self.cleanup_failures: list[CleanupFailure] = []
 
     def local_trace(self, workspace, *, expected_root=None, domain="cli"):
@@ -61,7 +62,14 @@ class ApplicationService:
             from newcode.trace.writer import open_sink
             port = open_sink(binding)
             recorder = TraceRecorder(origin="cli", sink=port)
-            self.register_cleanup("trace" if domain == "cli" else "trace_" + domain, port.close, order=51)
+            def close_trace():
+                with self._lock:
+                    if self._trace_deadline is None:
+                        self._trace_deadline = monotonic() + 0.27
+                    deadline = self._trace_deadline
+                port.close(deadline=deadline)
+
+            self.register_cleanup("trace" if domain == "cli" else "trace_" + domain, close_trace, order=51)
             self.components["trace_health" if domain == "cli" else "trace_health_"+domain] = recorder.health
             return recorder
         except Exception:

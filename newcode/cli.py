@@ -511,7 +511,8 @@ def run_conversation(
             nonlocal registry, loop
             if not team_settings.enabled or team_attachment.store is None:
                 raise TeamError("team_coordinator_unavailable")
-            result = team_attachment.command(arguments)
+            with flows.flow("team", recorder=trace_recorder, session=session):
+                result = team_attachment.command(arguments)
             registry = registry_without_team_tools(registry)
             register_team_tools(registry, team_attachment)
             application.components["registry"] = registry
@@ -582,7 +583,7 @@ def run_conversation(
         raise
 
     local_trace = (trace_recorder is None and permission_manager_provider is None
-                   and ui_control is None and agent_event_sink is None and not coordinator.enabled)
+                   and ui_control is None and agent_event_sink is None)
     if local_trace:
         with suppress(Exception):
             trace_recorder = application.local_trace(
@@ -793,7 +794,7 @@ def run_conversation(
             # AgentLoop 可跨普通网页/CLI turn 复用，但 Permission 状态按请求选择。
             loop.permission_manager = permission_manager
 
-        # 仅显式注入的本机测试宿主可开启，不从聊天或项目配置读取。
+        # 仅宿主按本机许可或测试注入开启，不从聊天或项目配置读取。
         trace = None
         input_kind = "plain"
         if trace_recorder is not None and selected_permission_manager is None:

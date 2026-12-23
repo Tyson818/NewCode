@@ -1,5 +1,6 @@
 """只提取固定类别和有限数字，禁止任意文本、外部 ID 或嵌套对象。"""
 import re
+from functools import lru_cache
 from types import MappingProxyType
 
 _TOOLS = frozenset("read_file write_file replace_in_file run_command find_files search_code "
@@ -49,6 +50,7 @@ _SCHEMA = {
 }
 
 
+@lru_cache(maxsize=16)
 def _extra(kind):
     from .usage import MODELS, PURPOSES, TOKENS
     purposes = PURPOSES | {"hook", "webhook"}
@@ -58,13 +60,17 @@ def _extra(kind):
                  "attribution":{"pre_existing","external","mixed","unknown","command_isolated"}}, {})
     if kind == "file.write":
         return ({**_CALL, "operation":{"write","replace"}, "state":{"attempt","possible_partial","direct_tool"}},
-                {"target":"id","before":"id","after":"id","before_lines":int,"after_lines":int})
+                {"target":"id","before":"id","after":"id","before_lines":int,"after_lines":int,
+                 "size":{"empty","small","medium","large"},"replacements":int,
+                 "representation":{"logical_utf8"},"digest":{"run_hmac_sha256_128"},
+                 "before_missing":{"blind_write","restricted","oversize"},
+                 "after_missing":{"restricted","oversize"},"omission":{"restricted"}})
     if kind == "command":
         return ({**_CALL, "family":{"pytest","unittest","other"},
                  "state":{"not_started","attempt","timeout","launch_failed","returned"}},
                 {"exit_code":"signed","source":{"external_output"},"parser":int,
                  "verification":{"unknown","reported_pass","reported_fail","skipped_only"},
-                 "reason":{"ambiguous","summary","truncated","lossy","unrecognized"},
+                 "reason":{"ambiguous","summary","truncated","lossy","unrecognized","empty_suite","collection_error"},
                  **dict.fromkeys(("passed","failed","errors","skipped","xfailed","xpassed","ran"), int)})
     if kind == "flow.begin":
         return {"purpose": purposes}, {}
@@ -77,7 +83,7 @@ def _extra(kind):
     if kind == "boundary":
         return {"state": {"isolated_skill","cache","guard","denied","outside","shared","idle",
                 "mcp_attempt","mcp_return","hook_submit","hook_attempt","hook_return","accepted",
-                "rejected","delivered","timeout","cancel","unbound","collected","mixed","error"}}, {**_CALL,"link":"id"}
+                "rejected","delivered","timeout","cancel","unbound","inner_enter","inner_return","collected","mixed","error"}}, {**_CALL,"link":"id"}
     models = MODELS | {"other"}
     if kind == "request.begin":
         return {"request": "id", "purpose": PURPOSES, "provider": {"deepseek"}, "model": models}, {}
@@ -93,6 +99,8 @@ def validate(kind, values):
     if type(kind) is not str or type(values) is not dict:
         raise ValueError
     schema = _SCHEMA.get(kind)
+    if kind == "trace.seal" and "capture_ns" in values:
+        schema = {**schema, "capture_ns": int}
     if schema is None:
         schema, optional = _extra(kind)
         if not schema.keys() <= values.keys():

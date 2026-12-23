@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from newcode.trace import flows
+from newcode.trace import CallRef, flows
 
 import ipaddress
 import http.client
@@ -360,9 +360,18 @@ class HookToolGateway:
             flows.mark("denied")
             return HookGatewayResult(False, "hook_action_failed")
         flows.mark("hook_attempt")
+        # Hook 不创建 Agent 迭代，单次内部调度使用局部槽位 (0, 0)。
+        turn, purpose, _ = flows.usage.current()
+        ref = flows.observe(turn, CallRef, turn, 0, 0) if purpose == "hook" else None
+
+        def execute(item):
+            if ref is not None:
+                return execute_tool_call(item, self.registry, self.tool_context, trace=ref)
+            return execute_tool_call(item, self.registry, self.tool_context)
+
         records = self.scheduler.execute(
             [call],
-            lambda item: execute_tool_call(item, self.registry, self.tool_context),
+            execute,
             lambda _item: ToolResult.failure("run_command", "unknown_tool", "Unavailable"),
         )
         if len(records) != 1:

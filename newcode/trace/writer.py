@@ -44,8 +44,8 @@ class Sink:
             return False
         return self.writer.enqueue(self, item)
 
-    def close(self):
-        self.writer.release(self)
+    def close(self, *, deadline=None):
+        self.writer.release(self, deadline=deadline)
 
 
 class Writer:
@@ -88,9 +88,10 @@ class Writer:
             self.cv.notify()
             return True
 
-    def release(self, port):
+    def release(self, port, *, deadline=None):
         # 为 Windows 等待粒度及线程唤醒留出余量，排空与 join 共用总预算。
-        deadline = monotonic() + 0.27
+        if deadline is None:
+            deadline = monotonic() + 0.27
         with self.cv:
             if port.closed:
                 return

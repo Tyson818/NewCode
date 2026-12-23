@@ -13,7 +13,8 @@ _EARLY = {"provider_error", "provider_output_truncated", "provider_content_filte
 
 def valid_execution(events: list[TraceEvent], auxiliary=False) -> bool:
     requests, finished, core = set(), set(), []
-    running = set()
+    running, attempts = set(), {}
+    relation_seen = False
     for event in events:
         kind, f = event.kind, event.fields
         if kind == "request.begin":
@@ -28,18 +29,45 @@ def valid_execution(events: list[TraceEvent], auxiliary=False) -> bool:
             key = f["iteration"], f["index"]
             if key not in running:
                 return False
-        elif kind not in {"relation","dispatch","boundary","snapshot"}:
+            identity = (kind, *key)
+            detail = f.get("operation", f.get("family"))
+            if f["state"] == "attempt":
+                if identity in attempts:
+                    return False
+                attempts[identity] = detail
+            elif f["state"] == "not_started":
+                if identity in attempts:
+                    return False
+            elif attempts.pop(identity, None) != detail:
+                return False
+            if kind == "command" and (f["state"] == "returned") != ("exit_code" in f):
+                return False
+        elif kind == "relation":
+            if relation_seen:
+                return False
+            relation_seen = True
+        elif kind not in {"dispatch","boundary","snapshot"}:
             if kind == "tool.enter":
                 running.add((f["iteration"], f["index"]))
             elif kind == "tool.return":
-                running.discard((f["iteration"], f["index"]))
+                key = f["iteration"], f["index"]
+                if ("command", *key) in attempts or ("file.write", *key) in attempts:
+                    return False
+                running.discard(key)
             core.append(event)
-    if requests != finished:
+    if requests != finished or attempts:
         return False
     if auxiliary:
-        return bool(core and core[-1].kind == "flow.end" and all(
-            e.kind in {"context.begin","context.end","artifact.externalized","history.compacted"}
-            for e in core[:-1]))
+        if not core or events[-1].kind != "flow.end":
+            return False
+        steps = core[:-1]
+        if not steps:
+            return True
+        if steps[0].kind == "context.begin":
+            return len(steps) >= 2 and _valid_context(steps, "internal_error", manual=True)
+        return ([e.kind for e in steps] == ["tool.enter", "tool.return", "call.closed"]
+                and all(e.fields["iteration"] == e.fields["index"] == 0 for e in steps)
+                and steps[-1].fields["state"] == "returned")
     return _valid_core(core)
 
 
@@ -82,10 +110,10 @@ def _valid_core(events):
     return _valid_iteration(last, iteration, reason)
 
 
-def _valid_context(events, reason):
-    """本阶段只接受每轮开始时的一次自动准备，版本随真实替换递增。"""
+def _valid_context(events, reason, *, manual=False):
+    """轮首自动准备与独立手动压缩均按实际替换校验版本。"""
     first, *steps, last = events
-    if first.fields["manual"] or last.kind != "context.end":
+    if first.fields["manual"] != manual or last.kind != "context.end":
         return False
     version = first.fields["version"]
     state = last.fields["state"]

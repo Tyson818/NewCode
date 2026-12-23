@@ -824,6 +824,9 @@ class _MemberProvider:
 class _MemberTool:
     def __init__(self, runner, inner):
         self.runner, self.inner, self.spec = runner, inner, inner.spec
+        # 单次激活的包装器可能被交给并行 worker，显式传递最小观察句柄。
+        turn, purpose, _ = flows.usage.current()
+        self._boundary = turn if purpose == "team" else None
 
     def run(self, arguments, context):
         runner = self.runner
@@ -834,10 +837,17 @@ class _MemberTool:
             if self.spec.name not in runner._allowed_locked(member, view):
                 raise ToolFailure("disallowed_tool", "成员策略不允许该操作。")
             call = ToolCall("member-check", self.spec.name, dict(arguments))
-            flows.mark("guard")
-            runner.check_parent_permissions(call, self.inner)
+            flows.emit(self._boundary, "boundary", state="guard")
+            try:
+                runner.check_parent_permissions(call, self.inner)
+            except ToolFailure:
+                flows.emit(self._boundary, "boundary", state="denied")
+                raise
             decision = runner.permission.check(call, runner.tool_context, self.inner)
             if decision.decision is not PermissionDecisionValue.ALLOW:
-                flows.mark("denied")
+                flows.emit(self._boundary, "boundary", state="denied")
                 raise ToolFailure("permission_denied", "成员权限未允许该操作。")
-            return self.inner.run(dict(arguments), runner.tool_context)
+            flows.emit(self._boundary, "boundary", state="inner_enter")
+            result = self.inner.run(dict(arguments), runner.tool_context)
+            flows.emit(self._boundary, "boundary", state="inner_return")
+            return result

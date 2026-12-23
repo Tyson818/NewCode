@@ -1182,6 +1182,7 @@ class TeamAttachment:
             return {"member_id": member.member_id, "state": "stopping", "stopped": False}
         elif operation == "resume":
             runner.resume(expected_revision=args["expected_member_revision"])
+            flows.shared(getattr(runner, "trace_ticket", None))
             backend.wake(runner.scope)
         current = next(m for m in self.store.load_team(self.team_id).roster if m.member_id == member.member_id)
         return {"member_id": member.member_id, "state": current.state.value, "revision": current.revision}
@@ -1210,7 +1211,7 @@ class TeamAttachment:
         handle = self._handles.get(recipient)
         if handle:
             runner, backend = handle
-            flows.mark("shared")
+            flows.shared(getattr(runner, "trace_ticket", None))
             runner.wake(backend.wake)
 
     def detach(self):

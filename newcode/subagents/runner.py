@@ -577,7 +577,9 @@ class _GuardedTool:
             rules=latest.permission_deny_rules,
         )
         latest_request = build_permission_request(call, self.context, self.permission.mode, self.inner)
+        flows.mark("guard")
         if match_first_rule(latest_deny_set, latest_request) is not None:
+            flows.mark("denied")
             raise ToolFailure("permission_denied", "父策略拒绝该工具调用。")
         decision = self.permission.check(call, self.context, self.inner)
         if decision.decision is not PermissionDecisionValue.ALLOW:
@@ -593,7 +595,9 @@ class _GuardedTool:
         try:
             # 此 wrapper 自身已由 AgentLoop 的统一 executor 调用；底层 Tool 仅在
             # 最新策略与独立 PermissionManager 均放行后执行，避免第二条执行路径。
+            flows.mark("inner_enter")
             result = self.inner.run(dict(arguments), self.context)
+            flows.mark("inner_return")
             if cache_path is not None and result.ok:
                 self.cache.put(cache_path, result)
             return result
