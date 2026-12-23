@@ -22,7 +22,7 @@ _SCHEMA = {
     "agent.terminal": {"reason": _REASONS, "finish": _FINISH},
     "consumer.end": {"state": {"exhausted", "closed", "exception"}},
     "checkpoint": {"state": {"skipped", "returned", "failed"}},
-    "tool.proposed": {**_CALL, "tool": _TOOLS | {"other"}, "argument_count": int,
+    "tool.proposed": {**_CALL, "tool": _TOOLS | {"other", "parse_json", "parse_dsml"}, "argument_count": int,
                       "origin": {"model", "host"}},
     "tool.rewritten": _CALL,
     "permission.decision": {**_CALL, "layer": _LAYERS, "decision": {"allow", "deny", "require_confirmation"}},
@@ -91,7 +91,11 @@ def terminal(reason, finish):
 
 
 def proposal(call):
-    return {"tool": category(call.name, _TOOLS), "argument_count": min(32, len(call.arguments))}
+    tool = category(call.name, _TOOLS)
+    if type(call.name) is str and call.name == "__tool_call_parse_error__":
+        tool = ("parse_dsml" if type(call.id) is str and call.id == "dsml_tool_call_parse_error"
+                else "parse_json")
+    return {"tool": tool, "argument_count": min(32, len(call.arguments))}
 
 
 def decision_fields(decision):

@@ -102,8 +102,12 @@ class ToolContext:
     cwd: Path | None = None
     worktree_task_id: str | None = None
     workspace_identity: str = field(init=False)
+    # 保留解析前的绝对路径，供本机许可逐段校验，不参与工具权限或相等性判断。
+    original_workspace_root: Path = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        original = Path(self.workspace_root).absolute()
+        object.__setattr__(self, "original_workspace_root", original)
         root = Path(self.workspace_root).resolve(strict=False)
         cwd = Path(self.cwd).resolve(strict=False) if self.cwd is not None else root
         try:

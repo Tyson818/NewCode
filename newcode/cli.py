@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import TextIO
 from types import SimpleNamespace
@@ -580,6 +581,15 @@ def run_conversation(
             memory_cleanup_state["attempted"] = True
         raise
 
+    local_trace = (trace_recorder is None and permission_manager_provider is None
+                   and ui_control is None and agent_event_sink is None and not coordinator.enabled)
+    if local_trace:
+        with suppress(Exception):
+            trace_recorder = application.local_trace(
+                tool_context.original_workspace_root, expected_root=tool_context.workspace_root
+            )
+            if application.components.get("trace_error"):
+                print("Trace 记录受限：unavailable", file=error_output)
     system_open = False
     session_open = False
     request_sequence = 0
@@ -826,6 +836,12 @@ def run_conversation(
         if system_open:
             _safe_emit_cli_hook(hook_engine, HookEvent.SYSTEM_END, session, mode, tool_context)
         application.close_through(order=50)
+        if local_trace and trace_recorder is not None:
+            application.close_resource("trace")
+            with suppress(Exception):
+                health = application.components["trace_health"]()
+                if health["code"] != "ok":
+                    print("Trace 记录受限：" + health["code"], file=error_output)
         if memory_cleanup_state is not None and application.is_closed("memory"):
             memory_cleanup_state["attempted"] = True
 

@@ -1,4 +1,4 @@
-"""仅供显式注入的有界内存观察器。无后台线程、磁盘和网络。"""
+"""有界内存采集。仅对已授权的写入端投递不可变事件。"""
 from __future__ import annotations
 
 from asyncio import CancelledError
@@ -28,7 +28,7 @@ class TraceRecorder:
         self, *, origin: str = "host", max_active: int = 8, max_events: int = 512,
         max_history: int = 16, id_factory: Callable[[], UUID] = uuid4,
         clock: Callable[[], int] = monotonic_ns, utc: Callable[[], int] = time_ns,
-        receiver: Callable[[TraceEvent], bool] | None = None,
+        receiver: Callable[[TraceEvent], bool] | None = None, sink=None,
     ):
         for limit, ceiling in ((max_active, 64), (max_events, 4096), (max_history, 128)):
             if type(limit) is not int or not 1 <= limit <= ceiling:
@@ -43,7 +43,17 @@ class TraceRecorder:
         self.clock = clock
         self.utc = utc
         self.receiver = receiver
+        self.sink = sink
         self.refused = 0
+        self.capture_lost = 0
+
+    def health(self):
+        status = self.sink.health() if self.sink is not None else {"code": "ok"}
+        with self._lock:
+            status.update(refused=self.refused, capture_lost=self.capture_lost)
+            if status["code"] == "ok" and (self.refused or self.capture_lost):
+                status["code"] = "capture_gap"
+        return status
 
     def _new_id(self) -> UUID:
         value = self.id_factory()
@@ -110,6 +120,8 @@ class Turn:
         self._seq = 0
         self._lost = 0
         self._events: list[TraceEvent] = []
+        self._opened_ns = None
+        self._rejected = False
 
     def claim(self, session) -> bool:
         """防止已用过或错误会话的句柄接收另一个执行的事件。"""
@@ -139,6 +151,9 @@ class Turn:
 
     def _loss(self):
         self._lost = min(2**63 - 1, self._lost + 1)
+        if self._owner is not None and self._owner.sink is not None:
+            with self._owner._lock:
+                self._owner.capture_lost = min(2**63 - 1, self._owner.capture_lost + 1)
 
     def _record(self, kind, extract, fields):
         owner = self._owner
@@ -160,6 +175,18 @@ class Turn:
             self._loss()
             return
         self._events.append(event)
+        if owner.sink is not None and kind != "trace.seal":
+            if self._opened_ns is None:
+                self._opened_ns = utc
+            self._submit(owner.sink, event)
+
+    def _submit(self, sink, event, capture=None):
+        try:
+            if not sink.offer(self.identity, self._opened_ns, event, capture):
+                self._rejected = True
+        except _OBSERVER_ERRORS:
+            self._rejected = True
+            self._loss()
 
     def _completeness(self):
         if self._lost:
@@ -183,7 +210,16 @@ class Turn:
                 return
             try:
                 _emit(self, "trace.seal", None, expected=self._seq + 1, lost=self._lost)
-                report = Capture(self.identity, tuple(self._events), self._lost, self._completeness())
+                completeness = self._completeness()
+                status = "not_applicable"
+                if owner.sink is not None:
+                    if self._events and self._events[-1].kind == "trace.seal":
+                        self._submit(owner.sink, self._events[-1], completeness)
+                    else:
+                        self._rejected = True
+                    status = "incomplete" if self._rejected else "pending"
+                report = Capture(self.identity, tuple(self._events), self._lost,
+                                 "partial" if self._lost else completeness, status)
                 owner._finish(self, report)
             except _OBSERVER_ERRORS:
                 with owner._lock:
