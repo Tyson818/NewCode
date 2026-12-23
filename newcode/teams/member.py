@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from newcode.trace import flows
+
 from dataclasses import dataclass, replace
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
@@ -495,6 +497,17 @@ class TeamMemberRunner:
             raise TeamError("team_worker_failed")
 
     def activate(self, prompt="继续处理分配的任务与收件箱。", *, cancel_event=None, deadline=None):
+        ticket = getattr(self, "trace_ticket", None)
+        if ticket is None:
+            return self._activate(prompt, cancel_event=cancel_event, deadline=deadline)
+        # 成员在独立工作树运行，只保留生命周期与权限状态，不采集工作树正文。
+        with flows.flow("team", ticket=ticket) as turn:
+            flows.mark("outside")
+            result = self._activate(prompt, cancel_event=cancel_event, deadline=deadline)
+            flows.mark("idle" if result.natural else "error")
+            return result
+
+    def _activate(self, prompt="继续处理分配的任务与收件箱。", *, cancel_event=None, deadline=None):
         if not self._execution.acquire(blocking=False):
             raise TeamError("team_member_busy")
         try:
@@ -821,8 +834,10 @@ class _MemberTool:
             if self.spec.name not in runner._allowed_locked(member, view):
                 raise ToolFailure("disallowed_tool", "成员策略不允许该操作。")
             call = ToolCall("member-check", self.spec.name, dict(arguments))
+            flows.mark("guard")
             runner.check_parent_permissions(call, self.inner)
             decision = runner.permission.check(call, runner.tool_context, self.inner)
             if decision.decision is not PermissionDecisionValue.ALLOW:
+                flows.mark("denied")
                 raise ToolFailure("permission_denied", "成员权限未允许该操作。")
             return self.inner.run(dict(arguments), runner.tool_context)

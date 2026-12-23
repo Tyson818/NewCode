@@ -369,13 +369,34 @@ class WebConversationRuntime:
 
     def _run_cli_service(self) -> None:
         from newcode.cli import run_conversation
+        from newcode.trace import flows
+        from contextlib import suppress
+        recorders = {}
+        with suppress(Exception):
+            ctx = self.application.components["tool_context"]
+            for domain in ("web", "webhook"):
+                recorders[domain] = self.application.local_trace(
+                    ctx.original_workspace_root, expected_root=ctx.workspace_root, domain=domain)
+        self._delivery_trace = None
+        mixed = False
         def input_func(_prompt: str) -> str:
+            nonlocal mixed
             self._worker_ready.set()
             self._finish_previous_turn()
             item = self._input.get()
             if item is _STOP:
                 raise EOFError
             request_id, text, cancel_event, permission_manager = item
+            self.application.components["web_recorder"] = None
+            if permission_manager is not None:
+                mixed = True
+                with suppress(Exception):
+                    manager = flows.flow("webhook", recorder=recorders.get("webhook"))
+                    turn = manager.__enter__()
+                    self._delivery_trace = (request_id, manager, turn)
+                    flows.emit(turn, "boundary", state="accepted")
+            elif not mixed:
+                self.application.components["web_recorder"] = recorders.get("web")
             self._local.request_id = request_id
             self._local.streamed_text = ""
             self._local.stream_id = None
@@ -437,7 +458,20 @@ class WebConversationRuntime:
                 self.application.close()
                 self.application.components.pop("web_deferred_cleanup", None)
 
+    def trace_delivery(self, request_id, state):
+        from newcode.trace.recorder import emit
+        delivery = getattr(self, "_delivery_trace", None)
+        if delivery and delivery[0] == request_id:
+            emit(delivery[2], "boundary", state=state)
+
     def _finish_previous_turn(self) -> None:
+        delivery = getattr(self, "_delivery_trace", None)
+        if delivery:
+            from contextlib import suppress
+            with suppress(Exception):
+                self.trace_delivery(delivery[0], "delivered" if self._local.end_reason == "completed" else "error")
+                delivery[1].__exit__(None, None, None)
+            self._delivery_trace = None
         request_id = self.active_request_id
         if request_id is not None:
             self._bind_user_message(request_id)

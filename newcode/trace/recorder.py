@@ -34,6 +34,8 @@ class TraceRecorder:
             if type(limit) is not int or not 1 <= limit <= ceiling:
                 raise ValueError("容量越界")
         self._scope = SessionScope(origin)
+        if sink is not None and origin == "cli" and getattr(sink, "binding", None) is not None:
+            self._scope.origin = sink.binding.domain
         self._lock = RLock()
         self._active: WeakSet[Turn] = WeakSet()
         self._history: deque[Capture] = deque(maxlen=max_history)
@@ -46,11 +48,12 @@ class TraceRecorder:
         self.sink = sink
         self.refused = 0
         self.capture_lost = 0
+        self.capture_ns = 0
 
     def health(self):
         status = self.sink.health() if self.sink is not None else {"code": "ok"}
         with self._lock:
-            status.update(refused=self.refused, capture_lost=self.capture_lost)
+            status.update(refused=self.refused, capture_lost=self.capture_lost, capture_ns=self.capture_ns)
             if status["code"] == "ok" and (self.refused or self.capture_lost):
                 status["code"] = "capture_gap"
         return status
@@ -76,13 +79,19 @@ class TraceRecorder:
             self._history.clear()
             self._scope.reset()
 
-    def begin(self, session, *, link: TaskLink | None = None, constraints=()) -> Turn | None:
+    def begin(self, session, *, link: TaskLink | None = None, constraints=(), auxiliary=False) -> Turn | None:
         with self._lock:
             try:
                 if len(self._active) >= self.max_active:
                     raise OverflowError
-                identity = self._scope.bind(session, link, constraints, self._new_id, busy=bool(self._active))
+                scope = SessionScope("host") if auxiliary else self._scope
+                if auxiliary:
+                    scope.origin = self._scope.origin
+                identity = scope.bind(session, link, constraints, self._new_id,
+                                      busy=any(not t.auxiliary for t in self._active))
                 turn = Turn(self, identity, session)
+                turn.auxiliary = auxiliary
+                turn._stamp = scope.stamp
                 self._active.add(turn)
             except _OBSERVER_ERRORS:
                 self._scope.reset()
@@ -102,6 +111,7 @@ class TraceRecorder:
     def _finish(self, turn: Turn, report: Capture) -> None:
         with self._lock:
             self._active.discard(turn)
+            self.capture_ns = min(2**63 - 1, self.capture_ns + turn.capture_ns)
             self._history.append(report)
             self._scope.finish(report.identity, report.capture_completeness == "complete")
 
@@ -122,6 +132,7 @@ class Turn:
         self._events: list[TraceEvent] = []
         self._opened_ns = None
         self._rejected = False
+        self.capture_ns = 0
 
     def claim(self, session) -> bool:
         """防止已用过或错误会话的句柄接收另一个执行的事件。"""
@@ -192,8 +203,8 @@ class Turn:
         if self._lost:
             return "partial"
         events = self._events
-        if (not self._claimed or len(events) < 5 or len(events) != self._seq
-                or events[0].kind != "trace.open" or events[1].kind != "input.accepted"
+        if (not self._claimed or len(events) < 4 or len(events) != self._seq
+                or events[0].kind != "trace.open" or events[1].kind not in ("input.accepted","flow.begin")
                 or events[-1].kind != "trace.seal"
                 or events[-1].fields != {"expected": self._seq, "lost": 0}
                 or len({e.event_id for e in events}) != len(events)):
@@ -201,7 +212,7 @@ class Turn:
         if any(e.seq != seq or e.trace_id != self.identity.trace_id
                for seq, e in enumerate(events, 1)):
             return "partial"
-        return "complete" if valid_execution(events[2:-1]) else "unknown"
+        return "complete" if valid_execution(events[2:-1], events[1].kind == 'flow.begin') else "unknown"
 
     def close(self):
         with self._lock:
@@ -298,7 +309,9 @@ def _emit(turn: Turn, kind: str, extract=None, **fields) -> None:
         return
     with turn._lock:
         try:
+            start = monotonic_ns()
             turn._record(kind, extract, fields)
+            turn.capture_ns += monotonic_ns() - start
         except _OBSERVER_ERRORS:
             # 分配序号之前失败也必须留下缺口。
             turn._loss()

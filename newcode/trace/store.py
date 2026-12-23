@@ -60,8 +60,14 @@ class StoreError(Exception):
     """仅在内部传播固定类别。"""
 
 
+def _schema(binding):
+    if binding.domain not in ("cli", "web", "webhook"):
+        raise StoreError("unsafe_scope")
+    return tuple(sql.replace("origin='cli'", f"origin='{binding.domain}'") for sql in SCHEMA)
+
+
 def _initialize(db, binding):
-    for statement in SCHEMA:
+    for statement in _schema(binding):
         db.execute(statement)
     db.execute("INSERT INTO meta VALUES(1,1,?,?,?,0,0,0)",
                (binding.instance.hex, binding.epoch, binding.key))
@@ -72,7 +78,7 @@ def _check_schema(db, binding, *, full=True):
     if db.execute("PRAGMA user_version").fetchone()[0] != 1:
         raise StoreError("unsupported_version")
     definitions = {r[0] for r in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")}
-    if definitions != set(SCHEMA):
+    if definitions != set(_schema(binding)):
         raise StoreError("corrupt")
     if db.execute("SELECT schema_version,instance,epoch,binding_key FROM meta").fetchall() != [
             (1, binding.instance.hex, binding.epoch, binding.key)]:
@@ -213,9 +219,9 @@ def _project(db, key):
             outcome = terminals[0]
         if len(seals) != 1 or seq != expected or events[-1].seq > seq:
             status = "damaged"
-        elif (count == seq and count >= 5 and not lost and capture == "complete"
-              and events[0].kind == "trace.open" and events[1].kind == "input.accepted"
-              and valid_execution(events[2:-1])):
+        elif (count == seq and count >= 4 and not lost and capture == "complete"
+              and events[0].kind == "trace.open" and events[1].kind in ("input.accepted","flow.begin")
+              and valid_execution(events[2:-1], events[1].kind == 'flow.begin')):
             status = "complete"
         else:
             status = "partial"

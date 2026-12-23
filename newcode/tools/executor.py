@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from newcode.trace import CallRef, privacy
+from newcode.trace import CallRef, privacy, usage
 from newcode.trace.recorder import emit_call, observe
 
 from .registry import ToolRegistry
@@ -32,7 +32,8 @@ def execute_tool_call(
     if trace is not None:
         observe(trace.turn, emit_call, trace, "tool.enter")
     try:
-        result = tool.run(tool_call.arguments, context)
+        with usage.active(trace.turn if trace else None, "main", trace):
+            result = tool.run(tool_call.arguments, context)
     except ToolFailure as exc:
         result = ToolResult.failure(
             tool.spec.name,

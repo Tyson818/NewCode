@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from newcode.trace import usage as meter
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -77,7 +78,7 @@ class DeepSeekProvider:
                 or endpoint.path.rstrip("/") not in {"", "/v1"} or endpoint.query or endpoint.fragment):
             raise ProviderError("当前配置并非 DeepSeek 官方搜索端点。")
         client = self.client.with_options(max_retries=0, timeout=45.0)
-        response = client.chat.completions.create(
+        options = dict(
             model="deepseek-flash",
             messages=[
                 {"role": "system", "content": (
@@ -92,7 +93,15 @@ class DeepSeekProvider:
             max_tokens=1600,
             stream=False,
         )
-        return response if isinstance(response, dict) else response.model_dump()
+        request = meter.begin("deepseek-flash", "search")
+        state = "failed"
+        try:
+            response = client.chat.completions.create(**options)
+            meter.note(request, "sample", response)
+            state = "ok"
+            return response if isinstance(response, dict) else response.model_dump()
+        finally:
+            meter.note(request, "end", state)
 
     def stream_chat(
         self,
@@ -115,14 +124,18 @@ class DeepSeekProvider:
         pending_text = ""
         finish_reason: str | None = None
         stream = None
+        observation = meter.begin(request["model"])
+        state = "failed"
         try:
             stream = self.client.chat.completions.create(**request)
             for chunk in stream:
+                meter.note(observation, 'sample', chunk)
                 reason = _extract_finish_reason(chunk)
                 if reason is not None:
                     finish_reason = reason
                 text = _extract_delta_text(chunk)
                 if text:
+                    meter.note(observation, 'output')
                     pending_text += text
                     events, pending_text, dsml_buffer, dsml_mode = _drain_content_text(
                         pending_text,
@@ -132,6 +145,7 @@ class DeepSeekProvider:
                     )
                     yield from events
                 for item in _extract_tool_call_deltas(chunk):
+                    meter.note(observation, 'output')
                     index = item["index"]
                     buffer = buffers.setdefault(index, _ToolCallBuffer())
                     if item.get("id"):
@@ -166,11 +180,16 @@ class DeepSeekProvider:
                     yield TextDelta(DISALLOWED_TOOL_CALL_TEXT)
             if finish_reason is not None:
                 yield FinishReasonEvent(finish_reason)
+            state = "ok"
+        except GeneratorExit:
+            state = "interrupted"
+            raise
         except ProviderError:
             raise
         except Exception as exc:
             raise ProviderError("模型服务请求失败，请稍后重试。", exc) from exc
         finally:
+            meter.note(observation, "end", state)
             close = getattr(stream, "close", None)
             if callable(close):
                 close()

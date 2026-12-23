@@ -3,6 +3,7 @@ from __future__ import annotations
 import locale
 import os
 import subprocess
+from newcode.trace import evidence
 
 from newcode.worktrees.command_sandbox import reject_unisolated_command
 
@@ -118,11 +119,14 @@ class RunCommandTool:
                 context.command_timeout_seconds,
             )
         except ToolFailure as exc:
+            evidence.command("not_started")
             return ToolResult.failure(self.spec.name, exc.code, exc.message, exc.details)
         if context.worktree_task_id is not None:
             # cwd/参数过滤不构成进程级文件系统隔离；没有已验证 backend 就绝不启动。
+            evidence.command("not_started", command)
             return reject_unisolated_command(self.spec.name)
         try:
+            evidence.command("attempt", command)
             completed = subprocess.run(
                 command,
                 cwd=context.cwd,
@@ -131,6 +135,7 @@ class RunCommandTool:
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
+            evidence.command("timeout", command)
             stdout, stdout_lossy = _decode_output(exc.stdout)
             stderr, stderr_lossy = _decode_output(exc.stderr)
             details = {
@@ -148,9 +153,13 @@ class RunCommandTool:
                 details,
             )
 
+        except OSError:
+            evidence.command("launch_failed", command)
+            raise
         stdout, stdout_lossy = _decode_output(completed.stdout)
         stderr, stderr_lossy = _decode_output(completed.stderr)
 
+        evidence.command("returned", command, completed, stdout, stderr, stdout_lossy or stderr_lossy)
         data = {
             "command": command,
             "exit_code": completed.returncode,

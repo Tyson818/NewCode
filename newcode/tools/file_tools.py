@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from newcode.trace import evidence
+
 from .types import JsonObject, ToolContext, ToolFailure, ToolResult, ToolSpec, require_string
 from .workspace import Workspace
 
@@ -70,7 +72,7 @@ class WriteFileTool:
             workspace = Workspace(context.workspace_root)
             path = workspace.resolve_user_path(path_value)
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            evidence.write(path, context.workspace_root, content)
         except ToolFailure as exc:
             return ToolResult.failure(self.spec.name, exc.code, exc.message, exc.details)
         return ToolResult.success(
@@ -131,7 +133,7 @@ class ReplaceInFileTool:
                 {"path": path_value, "matches": count},
             )
 
-        path.write_text(content.replace(old_text, new_text, 1), encoding="utf-8")
+        evidence.write(path, context.workspace_root, content.replace(old_text, new_text, 1), content)
         return ToolResult.success(
             self.spec.name,
             {"path": workspace.relative(path), "replacements": 1},

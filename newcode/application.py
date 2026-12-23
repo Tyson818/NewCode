@@ -49,20 +49,20 @@ class ApplicationService:
         self._closed: set[str] = set()
         self.cleanup_failures: list[CleanupFailure] = []
 
-    def local_trace(self, workspace, *, expected_root=None):
-        """仅供本机 CLI 启动时使用。失败只留固定类别，不暴露路径。"""
+    def local_trace(self, workspace, *, expected_root=None, domain="cli"):
+        """仅供本机授权的宿主启动时使用。失败只留固定类别，不暴露路径。"""
         port = None
         try:
             from newcode.trace.policy import load_binding
-            binding = load_binding(workspace)
+            binding = load_binding(workspace, domain=domain)
             if binding is None or (expected_root is not None and binding.workspace != expected_root):
                 return None
             from newcode.trace import TraceRecorder
             from newcode.trace.writer import open_sink
             port = open_sink(binding)
             recorder = TraceRecorder(origin="cli", sink=port)
-            self.register_cleanup("trace", port.close, order=51)
-            self.components["trace_health"] = recorder.health
+            self.register_cleanup("trace" if domain == "cli" else "trace_" + domain, port.close, order=51)
+            self.components["trace_health" if domain == "cli" else "trace_health_"+domain] = recorder.health
             return recorder
         except Exception:
             if port is not None:

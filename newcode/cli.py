@@ -62,7 +62,7 @@ from newcode.memory.service import MemoryGenerationRequest, MemoryService
 from newcode.memory.store import MemoryStore
 from newcode.persistence import SessionArchive, SessionArchiveError
 from newcode.session import ChatMessage, ChatSession
-from newcode.trace import TraceRecorder, Turn, emit
+from newcode.trace import flows, TraceRecorder, Turn, emit
 from newcode.trace.recorder import safe_begin, safe_close
 from newcode.tools.registry import ToolRegistry, create_default_registry
 from newcode.tools.types import ToolContext
@@ -614,6 +614,8 @@ def run_conversation(
         # CLI 和普通网页请求仍使用共享会话的原始 manager。
         selected_permission_manager = permission_manager_provider() if permission_manager_provider is not None else None
         permission_manager = selected_permission_manager or base_permission_manager
+        if permission_manager_provider is not None:
+            trace_recorder = application.components.get("web_recorder") if selected_permission_manager is None else None
         application.components["active_permission_manager"] = permission_manager
         if not text:
             continue
@@ -633,6 +635,7 @@ def run_conversation(
                 mcp_status_summary,
                 provider,
                 team_command,
+                trace_recorder,
             ),
             ui=command_ui,
         )
@@ -753,7 +756,8 @@ def run_conversation(
                     skill_catalog=skill_catalog,
                 )
                 if activation.loaded.metadata.frontmatter.mode.value == "isolated":
-                    result = runner.run_isolated(activation, outcome.skill_parameters, mode=mode)
+                    with flows.flow("skill", recorder=trace_recorder):
+                        result = runner.run_isolated(activation, outcome.skill_parameters, mode=mode)
                     if result.ok:
                         command_ui.info(result.summary)
                         _safe_checkpoint(session_archive, session)
@@ -792,7 +796,7 @@ def run_conversation(
         # 仅显式注入的本机测试宿主可开启，不从聊天或项目配置读取。
         trace = None
         input_kind = "plain"
-        if trace_recorder is not None and permission_manager_provider is None:
+        if trace_recorder is not None and selected_permission_manager is None:
             trace = safe_begin(trace_recorder, session)
             if submission.parse_kind is CommandParseKind.COMMAND:
                 input_kind = "skill" if outcome.kind is CommandOutcomeKind.SKILL_REQUEST else "review"
@@ -864,11 +868,16 @@ def _command_runtime(
     mcp_status_summary: str,
     provider: ChatProvider,
     team_command=None,
+    recorder=None,
 ) -> CommandRuntime:
     """仅把既有的受控本地查询与生命周期能力交给内置命令。"""
 
     def compact() -> str:
-        return context_manager.manual_compact(lambda prompt: _generate_summary(provider, prompt))
+        generator = lambda prompt: _generate_summary(provider, prompt)
+        with flows.flow("compact_manual", recorder=recorder, session=session) as turn:
+            if turn is None or type(context_manager) is not ContextManager:
+                return context_manager.manual_compact(generator)
+            return context_manager.manual_compact(generator, trace=turn)
 
     def list_sessions() -> tuple[object, ...]:
         if archive is None:

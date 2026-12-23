@@ -11,7 +11,39 @@ _EARLY = {"provider_error", "provider_output_truncated", "provider_content_filte
           "provider_finish_reason_unsupported", "user_cancelled", "internal_error", "interrupted"}
 
 
-def valid_execution(events: list[TraceEvent]) -> bool:
+def valid_execution(events: list[TraceEvent], auxiliary=False) -> bool:
+    requests, finished, core = set(), set(), []
+    running = set()
+    for event in events:
+        kind, f = event.kind, event.fields
+        if kind == "request.begin":
+            if f["request"] in requests:
+                return False
+            requests.add(f["request"])
+        elif kind == "request.end":
+            if f["request"] not in requests or f["request"] in finished:
+                return False
+            finished.add(f["request"])
+        elif kind in {"file.write","command"}:
+            key = f["iteration"], f["index"]
+            if key not in running:
+                return False
+        elif kind not in {"relation","dispatch","boundary","snapshot"}:
+            if kind == "tool.enter":
+                running.add((f["iteration"], f["index"]))
+            elif kind == "tool.return":
+                running.discard((f["iteration"], f["index"]))
+            core.append(event)
+    if requests != finished:
+        return False
+    if auxiliary:
+        return bool(core and core[-1].kind == "flow.end" and all(
+            e.kind in {"context.begin","context.end","artifact.externalized","history.compacted"}
+            for e in core[:-1]))
+    return _valid_core(core)
+
+
+def _valid_core(events):
     """先确定唯一终态，再逐轮核对，避免只看单个调用而遗漏跨事件矛盾。"""
     if events and events[-1].kind == "checkpoint":
         events = events[:-1]

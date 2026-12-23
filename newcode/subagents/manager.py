@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from newcode.trace import flows
+
 from collections import deque
 from dataclasses import dataclass
 import secrets
@@ -62,6 +64,7 @@ class _TaskRecord:
     scope_closed: bool = False
     launch_policy: ParentPolicySnapshot | None = None
     payload: object | None = None
+    trace_ticket: flows.Ticket | None = None
 
 
 class SubAgentManager:
@@ -159,6 +162,7 @@ class SubAgentManager:
                 background_requested=execution is TaskExecution.BACKGROUND,
                 launch_policy=self._policy_snapshots.get(scope),
                 payload=payload,
+                trace_ticket=flows.dispatch("subagent"),
             )
             self._tasks[task_id] = record
             self._queue.append(task_id)
@@ -349,6 +353,7 @@ class SubAgentManager:
                     budget=record.budget,
                     launch_policy=record.launch_policy,
                     payload=record.payload,
+                    trace_ticket=record.trace_ticket,
                 )
                 self._condition.notify_all()
             try:
@@ -408,6 +413,8 @@ class SubAgentManager:
     def _claim_result_locked(self, record: _TaskRecord) -> TaskResult:
         if record.result_claimed:
             raise SubAgentManagerError("subagent_result_already_collected")
+        if record.trace_ticket:
+            flows.mark("collected", link=record.trace_ticket.link)
         record.result_claimed = True
         record.notification_pending = False
         return TaskResult(

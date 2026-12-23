@@ -152,6 +152,7 @@ class WorkerTaskContext:
     budget: "TaskBudget" = field(repr=False, compare=False)
     launch_policy: "ParentPolicySnapshot | None" = field(default=None, repr=False, compare=False)
     payload: object | None = field(default=None, repr=False, compare=False)
+    trace_ticket: object | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

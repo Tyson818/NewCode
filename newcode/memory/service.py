@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import json
 import logging
+from newcode.trace import flows
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from typing import Any
@@ -62,7 +63,7 @@ class MemoryService:
         self.store = store
         self.generator = generator
         self.sensitive_values = tuple(sensitive_values)
-        self._queue: Queue[str | None] = Queue(maxsize=queue_size)
+        self._queue: Queue[tuple[str, flows.Ticket | None] | None] = Queue(maxsize=queue_size)
         self._stopping = Event()
         self._lock = Lock()
         self._accepting = True
@@ -79,7 +80,7 @@ class MemoryService:
             if not self._accepting:
                 return False
             try:
-                self._queue.put_nowait(snapshot)
+                self._queue.put_nowait((snapshot, flows.dispatch("auto_memory")))
             except Full:
                 return False
         return True
@@ -110,7 +111,9 @@ class MemoryService:
             try:
                 if snapshot is None or self._stopping.is_set():
                     return
-                self._process(snapshot)
+                text, ticket = snapshot
+                with flows.flow("auto_memory", ticket=ticket):
+                    self._process(text)
             finally:
                 self._queue.task_done()
 

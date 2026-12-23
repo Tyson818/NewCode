@@ -11,7 +11,7 @@ from typing import Any
 
 from newcode.agent.collector import AgentTurnResult, StreamingTurnCollector
 from newcode.trace import CallRef, Turn, emit
-from newcode.trace import privacy
+from newcode.trace import privacy, usage, flows
 from newcode.trace.recorder import Dispatch, bind_observer, emit_call, observe, trace_options
 from newcode.agent.config import AgentLoopConfig, StopReason
 from newcode.agent.events import (
@@ -162,31 +162,38 @@ class AgentLoop:
             trace = None
         if trace is not None:
             emit(trace, "input.accepted", lambda: privacy.input_shape(user_input, input_kind))
+            observe(trace, flows.relation, trace)
         self._turn_index += 1
         self._active_mode = mode
         if not _is_cancelled(cancel_flag):
-            self._emit_hook(HookEvent.TURN_START, mode)
+            with usage.active(trace):
+                self._emit_hook(HookEvent.TURN_START, mode)
         ended = False
+        def turn_hook(*args):
+            with usage.active(trace):
+                self._emit_hook(*args)
+
         last_iteration: int | None = None
         consumer = "exception"
         try:
             core = self._run_core
             options = trace_options(core, AgentLoop._run_core, trace)
-            for event in core(user_input, mode=mode, cancel_flag=cancel_flag, **options):
+            for event in flows.iterate(core(user_input, mode=mode, cancel_flag=cancel_flag, **options), trace):
                 if isinstance(event, AgentIterationStarted):
                     last_iteration = event.iteration
                     emit(trace, "iteration.begin", iteration=last_iteration)
                 if isinstance(event, AgentFinalAnswer):
-                    self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": "final_answer"})
+                    turn_hook(HookEvent.TURN_END, mode, {"stop.reason": "final_answer"})
                     ended = True
                 elif isinstance(event, AgentStopped):
                     if event.max_iterations is None:
                         event = replace(event, max_iterations=self.config.max_iterations)
                     if event.reason is StopReason.USER_CANCELLED:
-                        self._emit_hook(HookEvent.TURN_CANCELLED, mode, {"stop.reason": "user_cancelled"})
+                        emit(trace, "boundary", state="cancel")
+                        turn_hook(HookEvent.TURN_CANCELLED, mode, {"stop.reason": "user_cancelled"})
                     elif event.reason is StopReason.PROVIDER_ERROR:
-                        self._emit_hook(HookEvent.TURN_EXCEPTION, mode, {"exception.kind": "provider_error"})
-                    self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": event.reason.value})
+                        turn_hook(HookEvent.TURN_EXCEPTION, mode, {"exception.kind": "provider_error"})
+                    turn_hook(HookEvent.TURN_END, mode, {"stop.reason": event.reason.value})
                     ended = True
                 if trace is not None and isinstance(event, (AgentFinalAnswer, AgentStopped)):
                     if isinstance(event, AgentStopped):
@@ -200,19 +207,19 @@ class AgentLoop:
         except GeneratorExit:
             consumer = "closed"
             if not ended:
-                self._emit_hook(HookEvent.TURN_CANCELLED, mode, {"stop.reason": "generator_closed"})
-                self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": "user_cancelled"})
+                turn_hook(HookEvent.TURN_CANCELLED, mode, {"stop.reason": "generator_closed"})
+                turn_hook(HookEvent.TURN_END, mode, {"stop.reason": "user_cancelled"})
             raise
         except Exception:
             if not ended:
-                self._emit_hook(HookEvent.TURN_EXCEPTION, mode, {"exception.kind": "agent_exception"})
+                turn_hook(HookEvent.TURN_EXCEPTION, mode, {"exception.kind": "agent_exception"})
                 stopped = AgentStopped(
                     StopReason.INTERNAL_ERROR,
                     "本轮因内部执行错误停止；请检查安全诊断后重试。",
                     iteration=last_iteration,
                     max_iterations=self.config.max_iterations,
                 )
-                self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": StopReason.INTERNAL_ERROR.value})
+                turn_hook(HookEvent.TURN_END, mode, {"stop.reason": StopReason.INTERNAL_ERROR.value})
                 ended = True
                 observe(trace, lambda: trace.close_pending(last_iteration, "internal_error"))
                 emit(trace, "agent.terminal", reason="internal_error", finish="absent")
@@ -315,7 +322,7 @@ class AgentLoop:
                 try:
                     if self.context_manager is not None:
                         generator = self._generate_summary
-                        with bind_observer(self.context_manager, trace, trace, generator):
+                        with bind_observer(self.context_manager, trace, trace, generator), usage.active(trace, "compact_auto"):
                             self.context_manager.prepare(generator)
                     self._emit_hook(HookEvent.BEFORE_MODEL_REQUEST, mode)
                     injections = self.hook_actions.consume_prompt_injections() if self.hook_actions is not None else ()
@@ -341,7 +348,8 @@ class AgentLoop:
                 def active_provider_events():
                     events = iter(provider_events)
                     while not _is_cancelled(cancel_flag):
-                        event = next(events, None)
+                        with usage.active(trace, getattr(trace, "purpose", "main")):
+                            event = next(events, None)
                         if trace is not None and isinstance(event, ToolCallEvent):
                             observe(trace, lambda: _proposals(trace, event.tool_calls, iteration, "model"))
                         if event is None or _is_cancelled(cancel_flag):
@@ -432,7 +440,9 @@ class AgentLoop:
                 )
                 if self.memory_service is not None:
                     try:
-                        if not self.memory_service.submit(self.session.messages):
+                        with usage.active(trace):
+                            accepted = self.memory_service.submit(self.session.messages)
+                        if not accepted:
                             logging.getLogger(__name__).warning("memory_submit_rejected")
                     except Exception:
                         logging.getLogger(__name__).warning("memory_submit_failed")

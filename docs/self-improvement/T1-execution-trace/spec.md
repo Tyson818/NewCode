@@ -1,5 +1,7 @@
 # T1 · Execution Trace & Observability 需求规格
 
+**T1.3 实施边界（基准 c6aaff7）**　默认关闭。真实请求按 SDK create 计，未报告字段保留未知，冲突不进入合计。累计 Token 与费用估计分开，币种不合并。不改变请求选项、压缩阈值及权限。后台工作和维护独立成流。不同来源分别显式许可，Webhook 只允许最小投递事实。盲写无前像，命令退出与外部自报测试摘要分列，未绑定快照不证明覆盖最终文件。后文旧阶段状态按历史记录保留。
+
 **T1.2 第二轮整改通过阶段性验收。** 本轮基线为 `codex/web-message-order` 的 `05e0c2eb5db65c7e2d6e7aa9ad9560f531d1f61b`。T1 整体验收未完成。技术细节见 [plan.md](plan.md)，实施拆分见 [task.md](task.md)，逐项取证见 [checklist.md](checklist.md)。
 
 ## 1. 目标与既定边界

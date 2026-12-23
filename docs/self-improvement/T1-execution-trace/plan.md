@@ -1,5 +1,12 @@
 # T1 · 技术方案与采集契约
 
+### D14–D21 落地差异
+
+- v1 事件白名单扩充 `request.begin/end`、`command`、`file.write`、`snapshot`、`flow.begin/end`、`dispatch`、`relation`、`boundary`。限定类别、随机内部标识、数字与 Decimal 字符串。请求配对验证，工具证据限制在调用区间内。上下文槽只覆盖同步调用或单步迭代，分派票据只携带冻结父身份、随机链接、用途、单调时刻与观察器弱引用。独立流各有封口，不把派发当作执行或子流完整保证。
+- `usage.py` 每请求合并累计快照，显式 0 可用。响应模型未知时不套用其他模型价。可选本机 policy 顶层 prices 数组，每项 model、from_ns、until_ns（UTC 左闭右开）、version、currency、rates。每百万 Token 十进制字符串，input/output 或 hit/miss/output，歧义时留空。累计工作与区间并集仅同流计算。手动 compact 独立维护，自动压缩、搜索和记忆均分用途。
+- `evidence.py` 对已有内存中的低风险逻辑文本使用进程临时密钥派生 Run 内匿名摘要，不取原路径、盲写前像或额外 Git 状态。快照只能由宿主显式传入，独占与完整同时成立才接受命令归属。解析器 v1 仅处理有限简单 pytest/unittest 命令和短输出。无独立验证时仅作 external_output。
+- 绑定项 origins 可列 cli、web、webhook，read_origins 独立授权，缺省为空。分别写 trace.sqlite3、trace-web.sqlite3、trace-webhook.sqlite3，并检查各库来源约束。混合会话在收到 Webhook 后保守停止 Web 采集直至宿主重启。独立工作树只留边界，Teams 共享唤醒不平摊调用。Hook、MCP 只标识边界，不推断远端效果。
+
 T1.2 第二轮整改后的持久化契约见第 7 节，后续阶段保留设计方案。需求编号见 [spec.md](spec.md)，任务与验证见 [task.md](task.md) 和 [checklist.md](checklist.md)。源码定位基于 `0b4bc5a`。设计沿用 T0 的 [现状审查](../architecture/current-state.md)、[设计取舍](../architecture/design-decisions.md) 与 [评测切分](../architecture/evaluation-strategy.md)。
 
 ## 1. 架构选择

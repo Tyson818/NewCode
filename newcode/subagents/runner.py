@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from newcode.trace import flows
+
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -441,7 +443,8 @@ class SubAgentRunner:
                 memory_service=None,
                 hook_engine=None,
             )
-            for event in loop.run(task.task_input, mode=mode, cancel_flag=task.cancel_event):
+            for event in flows.child_events(loop, task.task_input, getattr(task, "trace_ticket", None),
+                                            mode=mode, cancel_flag=task.cancel_event):
                 if isinstance(event, AgentFinalAnswer):
                     return WorkerResult(summary=redact_text(event.content, child_context.sensitive_values)[:MAX_TASK_SUMMARY_CHARS])
                 if isinstance(event, AgentStopped):
@@ -514,6 +517,7 @@ class _GuardedProvider:
     def stream_chat(self, messages, tools=None, allow_tool_calls=True) -> Iterator[ProviderEvent]:
         latest = self.runner._latest(self.task)
         self.permission.mode = most_restrictive_permission_mode(self.permission.mode, latest.permission_mode)
+        flows.mark("guard")
         allowed = self.runner._allowed(self.task, self.launch, self.allow, self.deny, self.mode)
         filtered_tools = [
             item for item in (tools or ())
@@ -577,12 +581,14 @@ class _GuardedTool:
             raise ToolFailure("permission_denied", "父策略拒绝该工具调用。")
         decision = self.permission.check(call, self.context, self.inner)
         if decision.decision is not PermissionDecisionValue.ALLOW:
+            flows.mark("denied")
             raise ToolFailure("permission_denied", "子任务权限检查未允许该工具。")
 
         cache_path = _safe_read_path(self.context.workspace_root, arguments) if self.name == "read_file" else None
         if cache_path is not None:
             cached = self.cache.get(cache_path)
             if cached is not None:
+                flows.mark('cache')
                 return cached
         try:
             # 此 wrapper 自身已由 AgentLoop 的统一 executor 调用；底层 Tool 仅在

@@ -36,7 +36,7 @@ def freeze(item: Envelope, binding) -> Envelope:
     i, e = item.identity, item.event
     if (type(item) is not Envelope or type(i) is not Identity or type(e) is not TraceEvent
             or not number(item.epoch, 1) or item.epoch != binding.epoch
-            or item.instance != binding.instance or not choice(i.origin, ("cli",))
+            or item.instance != binding.instance or not choice(i.origin, (binding.domain,)) or binding.reading
             or not number(i.generation, 1) or not number(i.goal_rev, 1)
             or not choice(i.boundary, ("new", "unlinked", "continue", "retry", "amend"))
             or not choice(i.semantics, ("not_retained",))
@@ -54,6 +54,11 @@ def freeze(item: Envelope, binding) -> Envelope:
             or e.event_version != 1 or e.policy_version != 1):
         raise ValueError("invalid_contract")
     fields = validate(e.kind, dict(e.fields))
+    if i.origin == "webhook" and not (
+            e.kind in {"trace.open","trace.seal","flow.end"} or
+            (e.kind == "flow.begin" and fields["purpose"] == "webhook") or
+            (e.kind == "boundary" and fields["state"] in {"accepted","delivered","timeout","cancel","error"})):
+        raise ValueError("restricted")
     if e.kind == "trace.seal":
         if not choice(item.capture, ("complete", "partial", "unknown")):
             raise ValueError("invalid_seal")

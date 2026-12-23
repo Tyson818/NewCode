@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -51,14 +52,18 @@ class Binding:
     epoch: int
     days: int
     budget: int
+    prices: tuple = ()
+    domain: str = "cli"
+    reading: bool = False
 
     @property
     def database(self):
-        return self.root / "workspaces" / self.instance.hex / "trace.sqlite3"
+        return self.root / "workspaces" / self.instance.hex / (
+            "trace.sqlite3" if self.domain == "cli" else f"trace-{self.domain}.sqlite3")
 
     def check(self, *, create=False):
         """仅写线程允许创建已经授权的子目录。"""
-        if load_binding(self.workspace) != self:
+        if load_binding(self.workspace, domain=self.domain, reading=self.reading) != self or (create and self.reading):
             raise ValueError("unsafe_scope")
         db = self.database
         for path in (db.parent.parent, db.parent):
@@ -91,7 +96,28 @@ def _unique(items):
     return result
 
 
-def load_binding(workspace: Path) -> Binding | None:
+def _prices(rows):
+    from .usage import MODELS
+    if type(rows) is not list or len(rows) > 64:
+        raise ValueError
+    result = []
+    for row in rows:
+        if (set(row) != {"model","from_ns","until_ns","version","currency","rates"}
+                or row["model"] not in MODELS or row["currency"] not in ("CNY","USD","EUR")
+                or not all(type(row[k]) is int and 0 <= row[k] < 2**63
+                           for k in ("from_ns","until_ns","version"))
+                or not row["from_ns"] < row["until_ns"]):
+            raise ValueError
+        rates = row["rates"]
+        if (set(rates) not in ({"input","output"}, {"hit","miss","output"})
+                or not all(re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,8})?", v) for v in rates.values())):
+            raise ValueError
+        result.append((row["model"],row["from_ns"],row["until_ns"],row["version"],row["currency"],
+                       tuple(sorted(rates.items()))))
+    return tuple(result)
+
+
+def load_binding(workspace: Path, *, domain="cli", reading=False) -> Binding | None:
     root = Path.home() / ".newcode" / "self-improvement"
     policy = root / "policy.json"
     if not policy.is_file():
@@ -107,25 +133,32 @@ def load_binding(workspace: Path) -> Binding | None:
     if len(raw) > 65536:
         raise ValueError("unsafe_scope")
     config = json.loads(raw, object_pairs_hook=_unique)
+    prices = _prices(config.pop("prices", []))
     if (set(config) != {"version", "trace_enabled", "bindings"}
             or type(config["version"]) is not int or config["version"] != 1
-            or config["trace_enabled"] is not True or type(config["bindings"]) is not list):
+            or type(config["trace_enabled"]) is not bool or (not reading and not config["trace_enabled"]) or type(config["bindings"]) is not list):
         return None
     key = workspace_key(workspace)
     seen, instances = set(), set()
     match = None
     for entry in config["bindings"]:
+        readers = entry.pop("read_origins", [])
+        origins = entry.get("origins")
+        for group in (origins, readers):
+            if (type(group) is not list or len(group) != len(set(group))
+                    or not set(group) <= {"cli", "web", "webhook"}):
+                raise ValueError("unsafe_scope")
         if set(entry) != {"key", "instance", "epoch", "origins", "days", "budget"}:
             raise ValueError("unsafe_scope")
         instance = UUID(hex=entry["instance"])
         epoch, days, budget = entry["epoch"], entry["days"], entry["budget"]
         if (instance.version != 4 or instance.hex != entry["instance"] or instance in instances
-                or entry["key"] in seen or entry["origins"] not in ([], ["cli"])
+                or entry["key"] in seen
                 or not all(type(v) is int for v in (epoch, days, budget))
                 or not 1 <= epoch < 2**63 or not 1 <= days <= 14 or not 0 < budget <= 100 << 20):
             raise ValueError("unsafe_scope")
         seen.add(entry["key"])
         instances.add(instance)
-        if key == entry["key"] and entry["origins"] == ["cli"]:
-            match = Binding(workspace, root, key, instance, epoch, days, budget)
+        if key == entry["key"] and domain in (readers if reading else origins):
+            match = Binding(workspace, root, key, instance, epoch, days, budget, prices, domain, reading)
     return match

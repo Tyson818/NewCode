@@ -1,4 +1,5 @@
 """只提取固定类别和有限数字，禁止任意文本、外部 ID 或嵌套对象。"""
+import re
 from types import MappingProxyType
 
 _TOOLS = frozenset("read_file write_file replace_in_file run_command find_files search_code "
@@ -48,11 +49,56 @@ _SCHEMA = {
 }
 
 
+def _extra(kind):
+    from .usage import MODELS, PURPOSES, TOKENS
+    purposes = PURPOSES | {"hook", "webhook"}
+    if kind == "snapshot":
+        return ({**_CALL, "baseline":{"tracked","dirty","untracked","non_git","unknown"},
+                 "change":{"create","modify","delete","unknown"}, "snapshot":"id",
+                 "attribution":{"pre_existing","external","mixed","unknown","command_isolated"}}, {})
+    if kind == "file.write":
+        return ({**_CALL, "operation":{"write","replace"}, "state":{"attempt","possible_partial","direct_tool"}},
+                {"target":"id","before":"id","after":"id","before_lines":int,"after_lines":int})
+    if kind == "command":
+        return ({**_CALL, "family":{"pytest","unittest","other"},
+                 "state":{"not_started","attempt","timeout","launch_failed","returned"}},
+                {"exit_code":"signed","source":{"external_output"},"parser":int,
+                 "verification":{"unknown","reported_pass","reported_fail","skipped_only"},
+                 "reason":{"ambiguous","summary","truncated","lossy","unrecognized"},
+                 **dict.fromkeys(("passed","failed","errors","skipped","xfailed","xpassed","ran"), int)})
+    if kind == "flow.begin":
+        return {"purpose": purposes}, {}
+    if kind == "flow.end":
+        return {"state": {"returned", "failed", "interrupted"}}, {}
+    if kind == "relation":
+        return {"purpose": purposes, "parent": "id", "link": "id", "queued_ns": int}, {}
+    if kind == "dispatch":
+        return {"purpose": purposes, "link": "id"}, _CALL
+    if kind == "boundary":
+        return {"state": {"isolated_skill","cache","guard","denied","outside","shared","idle",
+                "mcp_attempt","mcp_return","hook_submit","hook_attempt","hook_return","accepted",
+                "rejected","delivered","timeout","cancel","unbound","collected","mixed","error"}}, {**_CALL,"link":"id"}
+    models = MODELS | {"other"}
+    if kind == "request.begin":
+        return {"request": "id", "purpose": PURPOSES, "provider": {"deepseek"}, "model": models}, {}
+    if kind == "request.end":
+        return ({"request": "id", "state": {"ok","failed","interrupted"}, "duration_ns": int,
+                 "returned": models | {"absent"}, "quality": {"actual","partial","missing","conflict"}},
+                {**dict.fromkeys(TOKENS, int), "first_ns": int, "output_ns": int,
+                 "estimated_cost": "decimal", "currency": {"CNY","USD","EUR"}, "price_version": int})
+    raise ValueError
+
+
 def validate(kind, values):
-    if type(kind) is not str or kind not in _SCHEMA:
+    if type(kind) is not str or type(values) is not dict:
         raise ValueError
-    schema = _SCHEMA[kind]
-    if type(values) is not dict or len(values) != len(schema):
+    schema = _SCHEMA.get(kind)
+    if schema is None:
+        schema, optional = _extra(kind)
+        if not schema.keys() <= values.keys():
+            raise ValueError
+        schema = {**schema, **optional}
+    elif len(values) != len(schema):
         raise ValueError
     for key, value in values.items():
         if type(key) is not str or key not in schema:
@@ -63,6 +109,13 @@ def validate(kind, values):
                 raise ValueError
         elif rule is bool:
             if type(value) is not bool:
+                raise ValueError
+        elif rule == "signed":
+            if type(value) is not int or not -(2**63) <= value < 2**63:
+                raise ValueError
+        elif rule in ("id", "decimal"):
+            pattern = r"[0-9a-f]{32}" if rule == "id" else r"[0-9]{1,40}(?:\.[0-9]{1,16})?"
+            if type(value) is not str or not re.fullmatch(pattern, value):
                 raise ValueError
         elif type(value) is not str or len(value) > 64 or value not in rule:
             raise ValueError

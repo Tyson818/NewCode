@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from newcode.trace import flows
+
 from dataclasses import dataclass
 from pathlib import Path
 import secrets
@@ -86,7 +88,8 @@ class SkillRunner:
                 skill_catalog=SkillCatalog((activation.loaded.metadata,)),
             )
             result = SkillRunResult(False, code="skill_isolated_failed")
-            for event in loop.run(self.shared_input(activation, parameters), mode=mode):
+            ticket = flows.dispatch("skill")
+            for event in flows.child_events(loop, self.shared_input(activation, parameters), ticket, mode=mode):
                 if isinstance(event, AgentFinalAnswer):
                     summary = _safe_summary(event.content, self._tool_context.sensitive_values)
                     self._parent_session.add_assistant_message(

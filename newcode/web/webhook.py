@@ -233,6 +233,10 @@ class WebhookService:
         deadline = time.monotonic() + EXECUTION_TIMEOUT_SECONDS
         while self.runtime.active_request_id == request_id:
             if time.monotonic() >= deadline:
+                try:
+                    self.runtime.trace_delivery(request_id, "timeout")
+                except Exception:
+                    pass
                 self.runtime.cancel(request_id)
                 self._mark_unknown(archive, session.session_id, key_hash)
                 return _error(504, "webhook_outcome_unknown", request_id=request_id, status_name="outcome_unknown")

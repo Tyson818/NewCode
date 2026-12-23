@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from newcode.trace import flows
+
 from collections import deque
 from dataclasses import dataclass, field
 from contextlib import AbstractContextManager
@@ -1208,6 +1210,7 @@ class TeamAttachment:
         handle = self._handles.get(recipient)
         if handle:
             runner, backend = handle
+            flows.mark("shared")
             runner.wake(backend.wake)
 
     def detach(self):
@@ -1296,6 +1299,7 @@ class TeamRunnerFactory:
             provider_factory=self.provider_factory, default_model=self.default_model, policy=policy,
             worktree_manager=self.worktrees, permissions=self.permissions, enable_team_tools=True)
         self._runners = {s: r for s, r in self._runners.items() if not r._closed or r._owner is not None}
+        runner.trace_ticket = flows.dispatch("team")
         self._runners[scope] = runner
         return runner, self._backend
 

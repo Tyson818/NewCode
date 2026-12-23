@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from newcode.trace import flows
+
 import ipaddress
 import http.client
 import socket
@@ -355,7 +357,9 @@ class HookToolGateway:
         )
         decision = noninteractive.check(call, self.tool_context, tool)
         if decision.decision is not PermissionDecisionValue.ALLOW:
+            flows.mark("denied")
             return HookGatewayResult(False, "hook_action_failed")
+        flows.mark("hook_attempt")
         records = self.scheduler.execute(
             [call],
             lambda item: execute_tool_call(item, self.registry, self.tool_context),
@@ -363,6 +367,7 @@ class HookToolGateway:
         )
         if len(records) != 1:
             return HookGatewayResult(False, "hook_action_failed")
+        flows.mark("hook_return")
         result = records[0].result
         if result.ok:
             return HookGatewayResult(True)
@@ -428,17 +433,21 @@ class HookActionRunner:
                 except Exception:
                     self._record("hook_action_failed", rule)
                     return False
+        ticket = flows.dispatch("hook")
+        def perform():
+            with flows.flow("hook", ticket=ticket):
+                return self._perform(rule, context, generation, shell_gateway=shell_gateway)
+
         if rule.async_requested:
             if rule.event is HookEvent.BEFORE_TOOL:
                 self._record("hook_action_failed", rule)
                 return False
-            accepted = self.worker.submit(
-                lambda: self._perform(rule, context, generation, shell_gateway=shell_gateway)
-            )
+            accepted = self.worker.submit(perform)
+            flows.mark("hook_submit" if accepted else "rejected")
             if not accepted:
                 self._record("hook_action_failed", rule)
             return accepted
-        return self._perform(rule, context, generation, shell_gateway=shell_gateway)
+        return perform()
 
     def shutdown(self, timeout_seconds: float = 1.0) -> bool:
         with self._lock:
@@ -512,7 +521,9 @@ class HookActionRunner:
                     result = shell_gateway.run_shell(command, timeout)
                     code = result.code if not result.ok else None
             elif rule.action.type is HookActionType.HTTP_REQUEST:
+                flows.mark("hook_attempt")
                 code = self._http_request(rule, timeout)
+                flows.mark("hook_return")
             else:
                 code = "hook_action_failed"
             if monotonic() - started > timeout:
