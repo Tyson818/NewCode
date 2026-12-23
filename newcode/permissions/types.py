@@ -76,6 +76,7 @@ class ConfirmationResult:
     allowed: bool
     scope: ConfirmationScope
     reason: str = ""
+    cause: str = field(default="unknown", compare=False, repr=False)
 
 
 @dataclass(frozen=True)

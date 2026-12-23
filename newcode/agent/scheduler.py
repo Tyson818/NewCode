@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from newcode.tools.registry import ToolRegistry
 from newcode.tools.types import ToolCall, ToolResult
+from newcode.trace.recorder import ignore_read_errors, observe, take_observer
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,9 @@ class ToolScheduler:
         execute_call: Callable[[ToolCall], ToolResult],
         make_unknown_result: Callable[[ToolCall], ToolResult],
     ) -> list[ToolExecutionRecord]:
+        dispatch = None
+        with ignore_read_errors:
+            dispatch = take_observer(execute_call)
         batches = self.make_batches(tool_calls)
         known_indexes = {
             item.index
@@ -78,8 +82,14 @@ class ToolScheduler:
             for index, tool_call in enumerate(tool_calls)
             if index not in known_indexes
         ]
+        if dispatch is not None:
+            for record in records:
+                observe(dispatch.turn, lambda: dispatch.queue(record.tool_call, unknown=True))
 
         for batch in batches:
+            if dispatch is not None:
+                for item in batch.items:
+                    observe(dispatch.turn, lambda: dispatch.queue(item.tool_call))
             if batch.parallel and len(batch.items) > 1:
                 records.extend(self._execute_parallel(batch, execute_call))
                 continue

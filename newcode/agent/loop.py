@@ -10,6 +10,9 @@ import platform
 from typing import Any
 
 from newcode.agent.collector import AgentTurnResult, StreamingTurnCollector
+from newcode.trace import CallRef, Turn, emit
+from newcode.trace import privacy
+from newcode.trace.recorder import Dispatch, bind_observer, emit_call, observe, trace_options
 from newcode.agent.config import AgentLoopConfig, StopReason
 from newcode.agent.events import (
     AgentEvent,
@@ -36,7 +39,7 @@ from newcode.permissions.types import (
 )
 from newcode.prompt import PromptBuildContext, PromptBuilder, PromptEnvironment
 from newcode.prompt.modules import DynamicPromptBackground
-from newcode.providers.base import ChatProvider, ProviderError
+from newcode.providers.base import ChatProvider, ProviderError, ToolCallEvent
 from newcode.session import ChatMessage, ChatSession
 from newcode.tools.executor import execute_tool_call, make_failure_result
 from newcode.tools.registry import ToolRegistry, create_default_registry
@@ -57,6 +60,17 @@ _CATALOG_SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(api[_-]?key|token|secret|password|credential|authorization|cookie)\b(\s*[:=]\s*)[^\s,;]+"
 )
 _CATALOG_ABSOLUTE_PATH = re.compile(r"(?:(?:[A-Za-z]:[\\/]|/)[^\s,;\"']+|\\\\[^\\\s]+\\[^\s,;\"']+)")
+
+def _proposals(trace: Turn, calls: list[ToolCall], iteration: int, origin: str) -> None:
+    # 观察不得消耗业务迭代器，只读取已解析的列表。
+    if type(calls) not in (list, tuple):
+        raise ValueError
+    for call in calls:
+        index = trace.pending_proposals
+        trace.pending_proposals += 1
+        emit(trace, "tool.proposed", lambda: privacy.proposal(call),
+             iteration=iteration, index=index, origin=origin)
+
 
 class AgentLoop:
     def __init__(
@@ -139,19 +153,29 @@ class AgentLoop:
         *,
         mode: AgentMode = AgentMode.DO,
         cancel_flag: Any | None = None,
+        trace: Turn | None = None,
+        input_kind: str = "plain",
     ) -> Iterator[AgentEvent]:
         """在原有事件流外发射内部 Hook，不改变 AgentEvent 顺序。"""
 
+        if trace is not None and not observe(trace, lambda: trace.claim(self.session)):
+            trace = None
+        if trace is not None:
+            emit(trace, "input.accepted", lambda: privacy.input_shape(user_input, input_kind))
         self._turn_index += 1
         self._active_mode = mode
         if not _is_cancelled(cancel_flag):
             self._emit_hook(HookEvent.TURN_START, mode)
         ended = False
         last_iteration: int | None = None
+        consumer = "exception"
         try:
-            for event in self._run_core(user_input, mode=mode, cancel_flag=cancel_flag):
+            core = self._run_core
+            options = trace_options(core, AgentLoop._run_core, trace)
+            for event in core(user_input, mode=mode, cancel_flag=cancel_flag, **options):
                 if isinstance(event, AgentIterationStarted):
                     last_iteration = event.iteration
+                    emit(trace, "iteration.begin", iteration=last_iteration)
                 if isinstance(event, AgentFinalAnswer):
                     self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": "final_answer"})
                     ended = True
@@ -164,8 +188,17 @@ class AgentLoop:
                         self._emit_hook(HookEvent.TURN_EXCEPTION, mode, {"exception.kind": "provider_error"})
                     self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": event.reason.value})
                     ended = True
+                if trace is not None and isinstance(event, (AgentFinalAnswer, AgentStopped)):
+                    if isinstance(event, AgentStopped):
+                        observe(trace, lambda: trace.close_pending(last_iteration, event.reason.value))
+                    emit(trace, "agent.terminal", lambda: privacy.terminal(
+                        "final_answer" if isinstance(event, AgentFinalAnswer) else event.reason.value,
+                        event.finish_reason,
+                    ))
                 yield event
+            consumer = "exhausted"
         except GeneratorExit:
+            consumer = "closed"
             if not ended:
                 self._emit_hook(HookEvent.TURN_CANCELLED, mode, {"stop.reason": "generator_closed"})
                 self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": "user_cancelled"})
@@ -180,7 +213,21 @@ class AgentLoop:
                     max_iterations=self.config.max_iterations,
                 )
                 self._emit_hook(HookEvent.TURN_END, mode, {"stop.reason": StopReason.INTERNAL_ERROR.value})
-                yield stopped
+                ended = True
+                observe(trace, lambda: trace.close_pending(last_iteration, "internal_error"))
+                emit(trace, "agent.terminal", reason="internal_error", finish="absent")
+                try:
+                    yield stopped
+                    consumer = "exhausted"
+                except GeneratorExit:
+                    consumer = "closed"
+                    raise
+        finally:
+            if trace is not None:
+                if not ended:
+                    observe(trace, lambda: trace.close_pending(last_iteration, "interrupted"))
+                    emit(trace, "agent.terminal", reason="interrupted", finish="absent")
+                emit(trace, "consumer.end", state="exception" if trace.consumer_failed else consumer)
 
     def _run_core(
         self,
@@ -188,6 +235,7 @@ class AgentLoop:
         *,
         mode: AgentMode,
         cancel_flag: Any | None,
+        trace: Turn | None = None,
     ) -> Iterator[AgentEvent]:
         if _is_cancelled(cancel_flag):
             yield AgentStopped(
@@ -266,7 +314,9 @@ class AgentLoop:
                 collector = StreamingTurnCollector()
                 try:
                     if self.context_manager is not None:
-                        self.context_manager.prepare(self._generate_summary)
+                        generator = self._generate_summary
+                        with bind_observer(self.context_manager, trace, trace, generator):
+                            self.context_manager.prepare(generator)
                     self._emit_hook(HookEvent.BEFORE_MODEL_REQUEST, mode)
                     injections = self.hook_actions.consume_prompt_injections() if self.hook_actions is not None else ()
                     if _is_cancelled(cancel_flag):
@@ -292,6 +342,8 @@ class AgentLoop:
                     events = iter(provider_events)
                     while not _is_cancelled(cancel_flag):
                         event = next(events, None)
+                        if trace is not None and isinstance(event, ToolCallEvent):
+                            observe(trace, lambda: _proposals(trace, event.tool_calls, iteration, "model"))
                         if event is None or _is_cancelled(cancel_flag):
                             return
                         yield event
@@ -386,11 +438,17 @@ class AgentLoop:
                         logging.getLogger(__name__).warning("memory_submit_failed")
                 return
 
+            if trace is not None and application_tool:
+                observe(trace, lambda: _proposals(trace, turn_result.tool_calls, iteration, "host"))
             model_search = not application_tool and any(
                 call.name == SEARCH_TOOL for call in turn_result.tool_calls
             )
             if model_search and search_input is not None and iteration == 1:
                 if len(turn_result.tool_calls) != 1:
+                    if trace is not None:
+                        trace.pending_proposals = 0
+                        for index in range(len(turn_result.tool_calls)):
+                            emit(trace, "call.closed", iteration=iteration, index=index, state="mixed_search")
                     reply = "联网查询需要单独执行。请把公开查询和其他操作分开提出。"
                     self.session.add_assistant_message(reply)
                     yield AgentFinalAnswer(reply)
@@ -399,10 +457,14 @@ class AgentLoop:
                 prepared = make_search_call(contextual_search_question(search_input, search_history))
                 turn_result.tool_calls = [replace(prepared, id=turn_result.tool_calls[0].id)]
                 application_tool = True
+                emit(trace, "tool.rewritten", iteration=iteration, index=0)
 
             for tool_call in turn_result.tool_calls:
                 yield AgentToolCallStarted(tool_call, iteration=iteration)
 
+            # 消费者可能在任一 started 事件暂停或关闭。恢复后才移交整批提议。
+            if trace is not None:
+                trace.pending_proposals = 0
             disallowed_tool_call = self._find_disallowed_tool_call(
                 turn_result.tool_calls,
                 mode,
@@ -413,6 +475,13 @@ class AgentLoop:
                     None,
                 )
             if disallowed_tool_call is not None:
+                if trace is not None:
+                    blocked = observe(trace, lambda: next(
+                        i for i, c in enumerate(turn_result.tool_calls) if c is disallowed_tool_call
+                    ))
+                    for index in range(len(turn_result.tool_calls)):
+                        emit(trace, "call.closed", iteration=iteration, index=index,
+                             state="mode" if index == blocked else "batch_skipped")
                 result = self._make_disallowed_tool_result(
                     disallowed_tool_call,
                     mode,
@@ -440,6 +509,9 @@ class AgentLoop:
                 return
 
             if _is_cancelled(cancel_flag):
+                if trace is not None:
+                    for index in range(len(turn_result.tool_calls)):
+                        emit(trace, "call.closed", iteration=iteration, index=index, state="cancelled_before_run")
                 yield AgentStopped(
                     StopReason.USER_CANCELLED,
                     "用户已取消，本轮不会继续执行工具。",
@@ -447,27 +519,27 @@ class AgentLoop:
                 )
                 return
 
-            permission_records, allowed_tool_calls, allowed_indexes = self._precheck_permissions(
+            check = self._precheck_permissions
+            permission_records, allowed_tool_calls, allowed_indexes = check(
                 turn_result.tool_calls, cancel_flag=cancel_flag,
+                **trace_options(check, AgentLoop._precheck_permissions, trace, iteration=iteration),
             )
 
             if _is_cancelled(cancel_flag):
+                if trace is not None:
+                    for index in allowed_indexes:
+                        emit(trace, "call.closed", iteration=iteration, index=index, state="cancelled_before_run")
                 yield AgentStopped(StopReason.USER_CANCELLED, "用户已取消，本轮不会继续执行工具。", iteration=iteration)
                 return
 
-            hook_records, allowed_tool_calls, allowed_indexes = self._precheck_hooks(
+            hooks = self._precheck_hooks
+            hook_records, allowed_tool_calls, allowed_indexes = hooks(
                 allowed_tool_calls, allowed_indexes, mode,
+                **trace_options(hooks, AgentLoop._precheck_hooks, trace, iteration=iteration),
             )
 
-            def execute_if_active(call: ToolCall) -> ToolResult:
-                if _is_cancelled(cancel_flag):
-                    return ToolResult.failure(call.name, "tool_cancelled", "取消后未执行此工具。")
-                return self._execute_tool_call(call)
-
-            scheduled_records = self.scheduler.execute(
-                allowed_tool_calls,
-                execute_if_active,
-                self._make_unknown_tool_result,
+            scheduled_records = self._schedule_calls(
+                allowed_tool_calls, allowed_indexes, cancel_flag, trace, iteration,
             )
             execution_records = [
                 ToolExecutionRecord(
@@ -562,23 +634,48 @@ class AgentLoop:
             iteration=self.config.max_iterations,
         )
 
-    def _execute_tool_call(self, tool_call: ToolCall) -> ToolResult:
+    def _schedule_calls(self, calls, indexes, cancel_flag, trace, iteration):
+        # 回调只捕获本批的对应关系。调度器即使保留旧回调也无法领取下一批的事件。
+        dispatch = observe(trace, lambda: Dispatch(trace, iteration, calls, indexes))
+
+        def execute_if_active(call: ToolCall) -> ToolResult:
+            ref = observe(dispatch.turn, dispatch.start, call) if dispatch is not None else None
+            if _is_cancelled(cancel_flag):
+                emit_call(ref, "call.closed", state="cancelled_before_run")
+                return ToolResult.failure(call.name, "tool_cancelled", "取消后未执行此工具。")
+            execute = self._execute_tool_call
+            return execute(call, **trace_options(execute, AgentLoop._execute_tool_call, ref))
+
+        try:
+            with bind_observer(execute_if_active, trace, dispatch, reusable=True):
+                return self.scheduler.execute(calls, execute_if_active, self._make_unknown_tool_result)
+        finally:
+            if dispatch is not None:
+                observe(trace, dispatch.finish)
+
+    def _execute_tool_call(self, tool_call: ToolCall, trace: CallRef | None = None) -> ToolResult:
         if self.team_runtime is not None:
             from newcode.teams.types import TeamError
             try:
                 if tool_call.name not in self._visible_tool_names(self._active_mode):
+                    if trace is not None:
+                        emit_call(trace, "call.closed", state="policy")
                     return ToolResult.failure(tool_call.name, "disallowed_tool", "当前工具策略已收窄。")
                 previous = self._team_admissions.get(tool_call.id)
                 if previous != self._permission_stamp():
+                    if trace is not None:
+                        emit_call(trace, "call.closed", state="policy")
                     return ToolResult.failure(tool_call.name, "permission_denied", "工具权限已改变。")
                 with self.team_runtime.admission(tool_call.name, tool_call.arguments):
-                    result = execute_tool_call(tool_call, self.registry, self.tool_context)
+                    result = execute_tool_call(tool_call, self.registry, self.tool_context, trace=trace)
                     if tool_call.name == "load_skill" and result.ok:
                         self.team_runtime.publish(visible_tool_names(self._active_mode, self.registry, self.skill_state), self._active_mode)
                     return result
             except TeamError as exc:
+                if trace is not None:
+                    emit_call(trace, "call.closed", state="unknown")
                 return ToolResult.failure(tool_call.name, exc.code, "团队策略未允许该操作。")
-        return execute_tool_call(tool_call, self.registry, self.tool_context)
+        return execute_tool_call(tool_call, self.registry, self.tool_context, trace=trace)
 
     def _permission_stamp(self):
         manager = self.permission_manager
@@ -713,6 +810,7 @@ class AgentLoop:
     def _emit_hook(
         self, event: HookEvent, mode: AgentMode,
         extra: dict[str, Any] | None = None, *, hook_origin: bool = False,
+        trace: CallRef | None = None,
     ) -> bool:
         if self.hook_engine is None:
             return False
@@ -727,10 +825,15 @@ class AgentLoop:
                 event, fields,
                 sensitive_values=self.tool_context.sensitive_values,
             )
-            return self.hook_engine.emit(event, context, hook_origin=hook_origin).denied
+            denied = self.hook_engine.emit(event, context, hook_origin=hook_origin).denied
         except Exception:
             # Hook 内部失败不会改变主 Agent 流程，也不是合法 deny。
+            if trace is not None:
+                emit_call(trace, "hook.error")
             return False
+        if trace is not None:
+            emit_call(trace, "hook.decision", denied=denied)
+        return denied
 
     def _hook_tool_fields(self, tool_call: ToolCall) -> dict[str, Any]:
         fields: dict[str, Any] = {
@@ -748,6 +851,7 @@ class AgentLoop:
 
     def _precheck_hooks(
         self, allowed_calls: list[ToolCall], allowed_indexes: list[int], mode: AgentMode,
+        *, trace: Turn | None = None, iteration: int = 0,
     ) -> tuple[list[ToolExecutionRecord], list[ToolCall], list[int]]:
         if self.hook_engine is None:
             return [], allowed_calls, allowed_indexes
@@ -759,7 +863,13 @@ class AgentLoop:
                 remaining_calls.append(tool_call)
                 remaining_indexes.append(index)
                 continue
-            if self._emit_hook(HookEvent.BEFORE_TOOL, mode, self._hook_tool_fields(tool_call)):
+            hook = self._emit_hook
+            ref = observe(trace, lambda: CallRef(trace, iteration, index))
+            if hook(
+                HookEvent.BEFORE_TOOL, mode, self._hook_tool_fields(tool_call),
+                **trace_options(hook, AgentLoop._emit_hook, ref),
+            ):
+                emit(trace, "call.closed", iteration=iteration, index=index, state="hook")
                 denied.append(ToolExecutionRecord(
                     index=index, tool_call=tool_call,
                     result=make_failure_result(
@@ -829,6 +939,8 @@ class AgentLoop:
         tool_calls: list[ToolCall],
         *,
         cancel_flag: Any | None = None,
+        trace: Turn | None = None,
+        iteration: int = 0,
     ) -> tuple[list[ToolExecutionRecord], list[ToolCall], list[int]]:
         denied_records: list[ToolExecutionRecord] = []
         allowed_tool_calls: list[ToolCall] = []
@@ -843,6 +955,9 @@ class AgentLoop:
 
         for index, tool_call in enumerate(tool_calls):
             if _is_cancelled(cancel_flag):
+                if trace is not None:
+                    for skipped in range(index, len(tool_calls)):
+                        emit(trace, "call.closed", iteration=iteration, index=skipped, state="cancelled_before_run")
                 break
             if self.team_runtime is not None:
                 from newcode.teams.tools import TEAM_TOOLS, validate_arguments
@@ -851,6 +966,7 @@ class AgentLoop:
                     if tool_call.name in TEAM_TOOLS:
                         validate_arguments(tool_call.name, tool_call.arguments, self.team_runtime.role)
                 except TeamError as exc:
+                    emit(trace, "call.closed", iteration=iteration, index=index, state="policy")
                     denied_records.append(ToolExecutionRecord(index, tool_call,
                         ToolResult.failure(tool_call.name, exc.code, "团队参数或角色无效。")))
                     continue
@@ -859,7 +975,13 @@ class AgentLoop:
                 allowed_indexes.append(index)
                 continue
 
-            decision = self.permission_manager.check(tool_call, self.tool_context, self.registry.get(tool_call.name))
+            tool = self.registry.get(tool_call.name)
+            ref = observe(trace, lambda: CallRef(trace, iteration, index))
+            with bind_observer(self.permission_manager, trace, ref, tool_call):
+                decision = self.permission_manager.check(tool_call, self.tool_context, tool)
+            if trace is not None:
+                emit(trace, "permission.decision", lambda: privacy.decision_fields(decision),
+                     iteration=iteration, index=index)
             if decision.decision is PermissionDecisionValue.ALLOW:
                 if self.team_runtime is not None:
                     self._team_admissions[tool_call.id] = self._permission_stamp()
@@ -867,6 +989,7 @@ class AgentLoop:
                 allowed_indexes.append(index)
                 continue
 
+            emit(trace, "call.closed", iteration=iteration, index=index, state="permission")
             denied_records.append(
                 ToolExecutionRecord(
                     index=index,

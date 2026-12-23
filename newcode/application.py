@@ -265,9 +265,21 @@ class ConversationController:
         *,
         mode: Any,
         cancel_flag: Any | None = None,
+        trace: Any | None = None,
+        input_kind: str = "plain",
     ) -> Iterator[Any]:
         """委托给现有同步 AgentLoop；不复制执行、权限或调度逻辑。"""
 
+        if trace is not None:
+            from newcode.agent.loop import AgentLoop
+            from newcode.trace.recorder import observe, trace_options
+
+            run = agent_loop.run
+            options = trace_options(run, AgentLoop.run, trace, input_kind=input_kind)
+            if not options:
+                # 旧签名收不到句柄。入口代为认领，复用封口句柄时同样撤销续接资格。
+                observe(trace, lambda: trace.claim(agent_loop.session))
+            return run(text, mode=mode, cancel_flag=cancel_flag, **options)
         return agent_loop.run(text, mode=mode, cancel_flag=cancel_flag)
 
 
@@ -291,6 +303,14 @@ class ConfirmationDiagnostic:
     request_id: str | None
     tool_call_id: str | None
     reason: str
+
+
+@dataclass
+class _PendingConfirmation:
+    binding: ConfirmationBinding
+    deadline: float
+    choice: str | None = None
+    timed_out: bool = False
 
 
 class SynchronousConfirmationBroker:
@@ -317,7 +337,7 @@ class SynchronousConfirmationBroker:
         self._resolution_sink = resolution_sink or (lambda _binding, _result: None)
         self._timeout = timeout_seconds
         self._condition = Condition()
-        self._pending: dict[str, tuple[ConfirmationBinding, str | None, float]] = {}
+        self._pending: dict[str, _PendingConfirmation] = {}
         self._diagnostics: deque[ConfirmationDiagnostic] = deque(maxlen=diagnostic_limit)
         self._closed = False
 
@@ -369,7 +389,8 @@ class SynchronousConfirmationBroker:
                     reason="broker_closed" if self._closed else "confirmation_in_progress",
                 )
                 return _denied("Confirmation channel is unavailable.")
-            self._pending[confirmation_id] = (binding, None, deadline)
+            pending = _PendingConfirmation(binding, deadline)
+            self._pending[confirmation_id] = pending
             self._record_locked("requested", binding=binding, reason="pending")
         try:
             self._request_sink(binding, request, decision)
@@ -384,8 +405,9 @@ class SynchronousConfirmationBroker:
                 current = self._pending.get(confirmation_id)
                 if current is None:
                     self._record_locked("rejected", binding=binding, reason="pending_removed")
-                    return _denied("Confirmation is no longer pending.")
-                choice = current[1]
+                    cause = "timeout" if pending.timed_out else "confirmation_interrupted"
+                    return _denied("Confirmation is no longer pending.", cause)
+                choice = current.choice
                 if choice is not None:
                     self._pending.pop(confirmation_id, None)
                     result = _confirmation_result(choice)
@@ -405,7 +427,8 @@ class SynchronousConfirmationBroker:
                         "rejected", binding=binding,
                         reason="broker_closed" if self._closed else "timeout",
                     )
-                    result = _denied("Confirmation expired or was cancelled.")
+                    result = _denied("Confirmation expired or was cancelled.",
+                                     "confirmation_interrupted" if self._closed else "timeout")
                     try:
                         self._resolution_sink(binding, result)
                     except Exception:
@@ -438,7 +461,7 @@ class SynchronousConfirmationBroker:
                     "rejected", confirmation_id=confirmation_id, reason="not_pending_or_stale",
                 )
                 return False
-            binding = current[0]
+            binding = current.binding
             if (
                 binding.request_id != request_id
                 or binding.tool_call_id != tool_call_id
@@ -457,21 +480,22 @@ class SynchronousConfirmationBroker:
         if self._closed:
             self._record_locked("rejected", binding=binding, reason="broker_closed")
             return False
-        if current is None or current[0] != binding:
+        if current is None or current.binding != binding:
             self._record_locked("rejected", binding=binding, reason="not_pending_or_stale")
             return False
         if not isinstance(choice, str) or choice not in {"n", "o", "s"}:
             self._record_locked("rejected", binding=binding, reason="choice_invalid")
             return False
-        if current[1] is not None:
+        if current.choice is not None:
             self._record_locked("rejected", binding=binding, reason="decision_already_received")
             return False
-        if monotonic() >= current[2]:
+        if monotonic() >= current.deadline:
+            current.timed_out = True
             self._pending.pop(binding.confirmation_id, None)
             self._condition.notify_all()
             self._record_locked("rejected", binding=binding, reason="timeout")
             return False
-        self._pending[binding.confirmation_id] = (binding, choice, current[2])
+        current.choice = choice
         self._record_locked(
             "accepted", binding=binding,
             reason={"n": "deny", "o": "allow_once", "s": "allow_session"}[choice],
@@ -484,9 +508,9 @@ class SynchronousConfirmationBroker:
 
         with self._condition:
             current = self._pending.get(binding.confirmation_id)
-            if current is None or current[0] != binding or current[1] is not None:
+            if current is None or current.binding != binding or current.choice is not None:
                 return 0.0
-            return max(0.0, current[2] - monotonic())
+            return max(0.0, current.deadline - monotonic())
 
     def current_binding(self) -> ConfirmationBinding | None:
         """仅供服务端当前 scope 校验；客户端不能提交完整 binding。"""
@@ -494,25 +518,25 @@ class SynchronousConfirmationBroker:
         with self._condition:
             if len(self._pending) != 1:
                 return None
-            binding, choice, deadline = next(iter(self._pending.values()))
-            if choice is not None or monotonic() >= deadline:
+            current = next(iter(self._pending.values()))
+            if current.choice is not None or monotonic() >= current.deadline:
                 return None
-            return binding
+            return current.binding
 
     def reject_pending(self) -> None:
         """断连/取消时拒绝当前确认，但允许后续连接继续使用 broker。"""
 
         with self._condition:
-            for binding, _choice, _deadline in self._pending.values():
-                self._record_locked("rejected", binding=binding, reason="connection_lost_or_cancelled")
+            for pending in self._pending.values():
+                self._record_locked("rejected", binding=pending.binding, reason="connection_lost_or_cancelled")
             self._pending.clear()
             self._condition.notify_all()
 
     def close(self) -> None:
         with self._condition:
             self._closed = True
-            for binding, _choice, _deadline in self._pending.values():
-                self._record_locked("rejected", binding=binding, reason="broker_closed")
+            for pending in self._pending.values():
+                self._record_locked("rejected", binding=pending.binding, reason="broker_closed")
             self._pending.clear()
             self._condition.notify_all()
 
@@ -538,13 +562,13 @@ def _safe_confirmation_identity(value: str | None) -> str | None:
     return None
 
 
-def _denied(reason: str) -> ConfirmationResult:
-    return ConfirmationResult(False, ConfirmationScope.ONCE, reason)
+def _denied(reason: str, cause: str = "unknown") -> ConfirmationResult:
+    return ConfirmationResult(False, ConfirmationScope.ONCE, reason, cause=cause)
 
 
 def _confirmation_result(choice: str) -> ConfirmationResult:
     if choice == "o":
-        return ConfirmationResult(True, ConfirmationScope.ONCE, "Allowed once by UI confirmation.")
+        return ConfirmationResult(True, ConfirmationScope.ONCE, "Allowed once by UI confirmation.", cause="user_allowed")
     if choice == "s":
-        return ConfirmationResult(True, ConfirmationScope.SESSION, "Allowed for this session by UI confirmation.")
-    return _denied("Denied by UI confirmation.")
+        return ConfirmationResult(True, ConfirmationScope.SESSION, "Allowed for this session by UI confirmation.", cause="user_allowed")
+    return _denied("Denied by UI confirmation.", cause="user_denied")

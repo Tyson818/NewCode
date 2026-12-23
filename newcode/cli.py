@@ -61,6 +61,8 @@ from newcode.memory.service import MemoryGenerationRequest, MemoryService
 from newcode.memory.store import MemoryStore
 from newcode.persistence import SessionArchive, SessionArchiveError
 from newcode.session import ChatMessage, ChatSession
+from newcode.trace import TraceRecorder, Turn, emit
+from newcode.trace.recorder import safe_begin, safe_close
 from newcode.tools.registry import ToolRegistry, create_default_registry
 from newcode.tools.types import ToolContext
 from newcode.skills.commands import SkillCommandDispatcher, SkillCommandOverlay
@@ -274,6 +276,7 @@ def run_conversation(
     agent_event_sink: Callable[[object], None] | None = None,
     cancel_flag_provider: Callable[[], object | None] | None = None,
     permission_manager_provider: Callable[[], PermissionManager | None] | None = None,
+    trace_recorder: TraceRecorder | None = None,
 ) -> int:
     application = application_service or create_application_service(
         provider=provider,
@@ -776,14 +779,23 @@ def run_conversation(
             # AgentLoop 可跨普通网页/CLI turn 复用，但 Permission 状态按请求选择。
             loop.permission_manager = permission_manager
 
+        # 仅显式注入的本机测试宿主可开启，不从聊天或项目配置读取。
+        trace = None
+        input_kind = "plain"
+        if trace_recorder is not None and permission_manager_provider is None:
+            trace = safe_begin(trace_recorder, session)
+            if submission.parse_kind is CommandParseKind.COMMAND:
+                input_kind = "skill" if outcome.kind is CommandOutcomeKind.SKILL_REQUEST else "review"
         try:
             request_sequence += 1
             diagnostic_request_id = f"cli:{session.session_id or 'session'}:{request_sequence}"
+            events = controller.run_agent_input(
+                loop, text, mode=mode, trace=trace, input_kind=input_kind,
+                cancel_flag=cancel_flag_provider() if cancel_flag_provider is not None else None,
+            )
             _consume_agent_events(
-                controller.run_agent_input(
-                    loop, text, mode=mode,
-                    cancel_flag=cancel_flag_provider() if cancel_flag_provider is not None else None,
-                ),
+                events,
+                trace=trace,
                 output=output,
                 error_output=error_output,
                 tracked_session=session,
@@ -792,12 +804,13 @@ def run_conversation(
                 diagnostic_request_id=diagnostic_request_id,
             )
             # AgentLoop 已同步返回，executor 不再运行；自然完成与停止都及时存档。
-            _safe_checkpoint(session_archive, session)
+            _safe_checkpoint(session_archive, session, trace)
         except KeyboardInterrupt:
             print("\n已中断当前任务。", file=output)
             # 中断从同步执行栈返回后再保存，不与仍在执行的 executor 并发。
-            _safe_checkpoint(session_archive, session)
+            _safe_checkpoint(session_archive, session, trace)
         finally:
+            safe_close(trace)
             _remember_subagent_task_ids(session, subagent_task_ids)
         print("", file=output)
     finally:
@@ -958,7 +971,24 @@ def _generate_memory(provider: ChatProvider, request: MemoryGenerationRequest) -
     return "".join(parts)
 
 
-def _consume_agent_events(
+def _consume_agent_events(events, *, trace: Turn | None = None, **options) -> bool:
+    try:
+        return _consume_stream(events, **options)
+    except BaseException:
+        # 输出或消费失败时先结束生成器，确保其 finally 在 checkpoint 和封口之前执行。
+        if trace is not None:
+            trace.consumer_failed = True
+        try:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            # 已有消费者异常优先，不能用二次清理异常替换它。
+            pass
+        raise
+
+
+def _consume_stream(
     events,
     *,
     output: TextIO,
@@ -1063,16 +1093,19 @@ def _safe_create_session(archive: SessionArchive, session: ChatSession) -> None:
         return
 
 
-def _safe_checkpoint(archive: SessionArchive | None, session: ChatSession) -> None:
+def _safe_checkpoint(archive: SessionArchive | None, session: ChatSession, trace: Turn | None = None) -> None:
     if archive is None or session.session_id is None:
+        emit(trace, "checkpoint", state="skipped")
         return
     try:
         archive.checkpoint(session)
     except Exception:
+        emit(trace, "checkpoint", state="failed")
         import logging
 
         logging.getLogger(__name__).warning("session_checkpoint_failed")
         return
+    emit(trace, "checkpoint", state="returned")
 
 
 def _main_max_iterations(application: ApplicationService) -> int:

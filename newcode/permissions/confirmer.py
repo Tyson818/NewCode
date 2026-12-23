@@ -35,6 +35,7 @@ class DenyByDefaultConfirmer:
             allowed=False,
             scope=ConfirmationScope.ONCE,
             reason="No permission confirmer is configured; denied by default.",
+            cause="default_denied",
         )
 
 
@@ -60,6 +61,7 @@ class CliPermissionConfirmer:
                 allowed=False,
                 scope=ConfirmationScope.ONCE,
                 reason="Permission confirmation is not interactive; denied by default.",
+                cause="noninteractive",
             )
 
         self._print_summary(request, decision)
@@ -70,6 +72,7 @@ class CliPermissionConfirmer:
                 allowed=False,
                 scope=ConfirmationScope.ONCE,
                 reason="Permission confirmation was not completed; denied by default.",
+                cause="confirmation_interrupted",
             )
 
         normalized = answer.strip().lower()
@@ -78,17 +81,20 @@ class CliPermissionConfirmer:
                 allowed=True,
                 scope=ConfirmationScope.ONCE,
                 reason="Allowed once by CLI confirmation.",
+                cause="user_allowed",
             )
         if normalized in {"s", "session"}:
             return ConfirmationResult(
                 allowed=True,
                 scope=ConfirmationScope.SESSION,
                 reason="Allowed for this session by CLI confirmation.",
+                cause="user_allowed",
             )
         return ConfirmationResult(
             allowed=False,
             scope=ConfirmationScope.ONCE,
             reason="Denied by CLI confirmation.",
+            cause="user_denied" if normalized in {"n", "no"} else "unknown",
         )
 
     def _print_summary(

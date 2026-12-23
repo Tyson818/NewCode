@@ -2,9 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
+from newcode.trace import CallRef
+from newcode.trace.recorder import bind_observer, emit_call, ignore_read_errors, observe, take_observer
+
 from newcode.permissions.builtins import check_built_in_policies
 from newcode.permissions.confirmer import (
     DenyByDefaultConfirmer,
+    CliPermissionConfirmer,
     PermissionConfirmer,
 )
 from newcode.permissions.denylist import check_hard_denylist
@@ -77,7 +81,10 @@ class PermissionManager:
             confirmer=DenyByDefaultConfirmer(),
         )
 
-    def check(self, tool_call: Any, context: Any, tool: Any | None = None) -> PermissionDecision:
+    def check(self, tool_call: Any, context: Any, tool: Any | None = None, *,
+              trace: CallRef | None = None) -> PermissionDecision:
+        with ignore_read_errors:
+            trace = trace or take_observer(self, tool_call)
         request = build_permission_request(tool_call, context, self.mode, tool)
 
         hard_deny_decision = check_hard_denylist(request)
@@ -103,21 +110,40 @@ class PermissionManager:
                 return decision_from_rule(matched_rule, request)
 
         built_in_decision = check_built_in_policies(request)
-        if built_in_decision is not None:
-            return self.confirm_if_needed(request, built_in_decision)
-
-        mode_decision = decision_for_permission_mode(request)
-        return self.confirm_if_needed(request, mode_decision)
+        decision = built_in_decision if built_in_decision is not None else decision_for_permission_mode(request)
+        if trace is not None and decision.decision is PermissionDecisionValue.REQUIRE_CONFIRMATION:
+            with bind_observer(self, trace.turn, trace, request):
+                return self.confirm_if_needed(request, decision)
+        return self.confirm_if_needed(request, decision)
 
     def confirm_if_needed(
         self,
         request: Any,
         decision: PermissionDecision,
+        *, trace: CallRef | None = None,
     ) -> PermissionDecision:
+        with ignore_read_errors:
+            trace = trace or take_observer(self, request)
         if decision.decision is not PermissionDecisionValue.REQUIRE_CONFIRMATION:
             return decision
 
-        result = self.confirmer.confirm(request, decision)
+        if trace is not None:
+            observe(trace.turn, emit_call, trace, "confirmation.begin", lambda: {
+                "layer": decision.layer.value,
+                "source": ("default" if isinstance(self.confirmer, DenyByDefaultConfirmer)
+                           else "cli" if isinstance(self.confirmer, CliPermissionConfirmer) else "other"),
+            })
+        try:
+            result = self.confirmer.confirm(request, decision)
+        except BaseException:
+            if trace is not None:
+                observe(trace.turn, emit_call, trace, "confirmation.end", state="error", cause="unknown")
+            raise
+        if trace is not None:
+            observe(trace.turn, emit_call, trace, "confirmation.end", lambda: {
+                "state": "allowed" if result.allowed else "denied",
+                "cause": getattr(result, "cause", "unknown"),
+            })
         if result.allowed:
             if result.scope is ConfirmationScope.SESSION:
                 self._session_rules.add_allow_for_request(

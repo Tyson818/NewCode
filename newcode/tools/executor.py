@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from newcode.trace import CallRef, privacy
+from newcode.trace.recorder import emit_call, observe
+
 from .registry import ToolRegistry
 from .types import ToolCall, ToolContext, ToolFailure, ToolResult
 
@@ -10,9 +13,12 @@ def execute_tool_call(
     tool_call: ToolCall,
     registry: ToolRegistry,
     context: ToolContext,
+    *, trace: CallRef | None = None,
 ) -> ToolResult:
     tool = registry.get(tool_call.name)
     if tool is None:
+        if trace is not None:
+            observe(trace.turn, emit_call, trace, "call.closed", state="unknown_tool")
         return _mask_result(
             ToolResult.failure(
                 tool_call.name,
@@ -23,6 +29,8 @@ def execute_tool_call(
             context,
         )
 
+    if trace is not None:
+        observe(trace.turn, emit_call, trace, "tool.enter")
     try:
         result = tool.run(tool_call.arguments, context)
     except ToolFailure as exc:
@@ -40,6 +48,9 @@ def execute_tool_call(
             {"error_type": type(exc).__name__, "message": str(exc)},
         )
 
+    if trace is not None:
+        observe(trace.turn, emit_call, trace, "tool.return", lambda: privacy.result_fields(result))
+        observe(trace.turn, emit_call, trace, "call.closed", state="returned")
     return _mask_result(result, context)
 
 

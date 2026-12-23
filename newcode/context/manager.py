@@ -5,6 +5,8 @@ from pathlib import Path
 from typing import Any
 
 from newcode.session import ChatSession
+from newcode.trace import Turn, emit
+from newcode.trace.recorder import ignore_read_errors, take_observer
 
 from .artifacts import ArtifactStore
 from .estimator import TokenEstimator
@@ -20,13 +22,41 @@ class ContextManager:
         self.consecutive_failures = 0
         self.circuit_open = False
 
-    def prepare(self, generator: Callable[[str], str] | None = None) -> bool:
-        externalize_tool_results(self.session, self.artifacts)
+    def _externalize(self, trace: Turn | None, *, manual: bool) -> None:
+        if trace is not None:
+            emit(trace, "context.begin", lambda: {"version": self.session.context_version}, manual=manual)
+        result = externalize_tool_results(self.session, self.artifacts)
+        if trace is not None:
+            emit(trace, "artifact.externalized", lambda: {
+                "count": result.externalized, "failures": len(result.diagnostics),
+                "version": self.session.context_version,
+            })
+
+    def _finish_context(self, trace: Turn | None, state: str) -> None:
+        if trace is not None:
+            if state in ("replaced", "failed"):
+                emit(trace, "history.compacted", lambda: {"version": self.session.context_version},
+                     replaced=state == "replaced")
+            emit(trace, "context.end", lambda: {"version": self.session.context_version}, state=state)
+
+    def prepare(self, generator: Callable[[str], str] | None = None, *, trace: Turn | None = None) -> bool:
+        with ignore_read_errors:
+            trace = trace or take_observer(self, generator)
+        try:
+            self._externalize(trace, manual=False)
+            return self._prepare(generator, trace)
+        except BaseException:
+            self._finish_context(trace, "exception")
+            raise
+
+    def _prepare(self, generator: Callable[[str], str] | None, trace: Turn | None) -> bool:
         self.estimator.invalidate_for_version(self.session.context_version)
         estimated = self.estimator.estimate(self.session.messages, self.session.context_version)
         if generator is None or self.circuit_open or estimated < AUTO_THRESHOLD:
+            self._finish_context(trace, "unchanged")
             return False
         success = compact_history(self.session, generator)
+        self._finish_context(trace, "replaced" if success else "failed")
         if success:
             self.consecutive_failures = 0
             self.circuit_open = False
@@ -46,12 +76,19 @@ class ContextManager:
             self.circuit_open = self.consecutive_failures >= 3
         return success
 
-    def manual_compact(self, generator: Callable[[str], str]) -> str:
-        externalize_tool_results(self.session, self.artifacts)
-        self.estimator.invalidate_for_version(self.session.context_version)
-        if select_recent_start(self.session.messages) <= 0:
-            return "no_history"
-        return "compacted" if self.retry_manual(generator) else "failed"
+    def manual_compact(self, generator: Callable[[str], str], *, trace: Turn | None = None) -> str:
+        try:
+            self._externalize(trace, manual=True)
+            self.estimator.invalidate_for_version(self.session.context_version)
+            if select_recent_start(self.session.messages) <= 0:
+                self._finish_context(trace, "unchanged")
+                return "no_history"
+            success = self.retry_manual(generator)
+            self._finish_context(trace, "replaced" if success else "failed")
+            return "compacted" if success else "failed"
+        except BaseException:
+            self._finish_context(trace, "exception")
+            raise
 
     def cleanup(self) -> bool:
         try:
