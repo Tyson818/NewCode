@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import dataclass
+from time import monotonic
 import json
 import os
 from pathlib import Path
@@ -12,9 +14,9 @@ from uuid import UUID
 
 from . import usage
 from .policy import load_binding, _unique
-from .privacy import validate
+from .privacy import validate, constraints
 from .store import DAY, StoreError, _check_schema
-from .types import TraceEvent
+from .types import TraceEvent, Identity
 from .validation import valid_execution
 
 _ID = re.compile("[a-f0-9]{32}")
@@ -82,9 +84,7 @@ def _task_times(db, scope, task, bounds):
     return dict(observed_ns=window, between_ns=window-active["union_ns"], **active)
 
 
-def _entry(db, row, domain, bounds, detail):
-    key = _id(row["scope_id"]), _id(row["trace_id"])
-    events = _events(db, key)
+def _integrity(row, events):
     integrity = row["integrity"]
     if integrity not in ("complete", "open", "partial", "damaged"):
         raise ValueError
@@ -103,6 +103,13 @@ def _entry(db, row, domain, bounds, detail):
         integrity = "damaged"
     if integrity == "complete":
         integrity = row["effective"]
+    return integrity, outcome
+
+
+def _entry(db, row, domain, bounds, detail):
+    key = _id(row["scope_id"]), _id(row["trace_id"])
+    events = _events(db, key)
+    integrity, outcome = _integrity(row, events)
     result = dict(trace_id=key[1], origin=domain, opened_ns=_number(row["opened_ns"]),
                   integrity=integrity, outcome=outcome, usage=usage.totals(events),
                   conflicts=sum(e.fields.get("quality") == "conflict" for e in events))
@@ -160,10 +167,137 @@ def _entry(db, row, domain, bounds, detail):
     return result
 
 
+@dataclass(frozen=True)
+class TraceSlice:
+    identity: Identity
+    events: tuple[TraceEvent, ...]
+    integrity: str
+    required: tuple[str, ...]
+    foreground: bool
+
+
+@dataclass(frozen=True)
+class TaskSnapshot:
+    instance: str
+    epoch: int
+    streams: tuple[TraceSlice, ...]
+    file_id: tuple[int, int]
+
+
+def _task_snapshot(db, binding, trace_id, bounds):
+    # 不经展示层。按同一可见窗口读取根任务及直接的辅助执行。
+    sql = _WINDOW + "SELECT t.* FROM visible t WHERE "
+    anchors = db.execute(sql + "t.trace_id=? LIMIT 2", (*bounds, trace_id)).fetchall()
+    if len(anchors) != 1:
+        raise StoreError("not_visible")
+    anchor = anchors[0]
+    streams = []
+    remaining = 8 << 20
+    count = 0
+
+    def read(row, foreground):
+        nonlocal remaining, count
+        if len(streams) >= 128:
+            raise StoreError("limit_exceeded")
+        key = _id(row["scope_id"]), _id(row["trace_id"])
+        names = ("session_ref", "task_id", "run_id", "turn_id")
+        session, task, run, turn = (UUID(hex=_id(row[n])) for n in names)
+        raw = json.loads(row["constraints_json"])
+        if (type(raw) is not list or constraints(tuple(raw)) != tuple(raw)
+                or row["constraint_coverage"] not in ("host_supplied", "omitted", "unavailable")
+                or row["boundary"] not in ("new", "unlinked", "continue", "retry", "amend")
+                or row["temporary"] not in (0, 1) or not _number(row["generation"])
+                or not _number(row["goal_rev"])):
+            raise ValueError
+        identity = Identity(UUID(hex=key[0]), binding.domain, session, row["generation"],
+                            task, run, row["goal_rev"], turn, UUID(hex=key[1]),
+                            row["boundary"], tuple(raw), row["constraint_coverage"], bool(row["temporary"]))
+        events = []
+        required = ()
+        for e in db.execute("SELECT * FROM events WHERE scope_id=? AND trace_id=? ORDER BY seq", key):
+            count += 1
+            remaining -= len(e["payload"].encode()) + len(e["required"]) + 160
+            if count > 16384 or remaining < 0 or len(events) >= 4096:
+                raise StoreError("limit_exceeded")
+            if e["event_version"] != 1 or e["policy_version"] != 1:
+                raise StoreError("unsupported_version")
+            fields = validate(e["kind"], json.loads(e["payload"], object_pairs_hook=_unique))
+            if e["kind"] == "trace.seal":
+                req = json.loads(e["required"])
+                if (type(req) is not list or len(req) > 16 or len(set(req)) != len(req)
+                        or row["capture"] != e["capture"]):
+                    raise ValueError
+                required = tuple(sorted(_id(x) for x in req))
+            elif e["required"] != "[]" or e["capture"] is not None:
+                raise ValueError
+            events.append(TraceEvent(UUID(hex=_id(e["event_id"])), identity.trace_id,
+                                     _number(e["seq"]), e["kind"], _number(e["monotonic_ns"]),
+                                     _number(e["utc_ns"]), fields))
+        links = tuple(v[0] for v in db.execute(
+            "SELECT child FROM links WHERE scope_id=? AND trace_id=? ORDER BY child LIMIT 17", key))
+        state, _ = _integrity(row, events)
+        if links != required or state == "damaged" or (state == "complete" and row["local_state"] != state):
+            raise StoreError("corrupt")
+        if (not events or events[0].kind != "trace.open" or len(events) < 2
+                or events[0].seq != 1 or events[1].seq != 2):
+            raise StoreError("not_visible")
+        role = events[0].fields.get("role")
+        related = any(e.kind == "relation" for e in events)
+        if foreground:
+            if (related or events[1].kind != "input.accepted" or role == "auxiliary"
+                    or (not role and state != "complete")):
+                raise StoreError("not_visible")
+        elif role == "foreground":
+            raise ValueError
+        streams.append(TraceSlice(identity, tuple(events), state, required, foreground))
+
+    for row in db.execute(sql + """t.scope_id=? AND t.task_id=?
+                            ORDER BY t.opened_ns,t.trace_id LIMIT 129""",
+                          (*bounds, anchor["scope_id"], anchor["task_id"])):
+        if any(row[k] != anchor[k] for k in ("session_ref", "generation", "temporary")):
+            raise StoreError("corrupt")
+        read(row, True)
+    parents = {s.identity.trace_id.hex for s in streams}
+    # 只有票据和父标识匹配才能关联。缺失或失效的必需链接只降低完整性。
+    if any(e.kind == "dispatch" for s in streams for e in s.events):
+        for row in db.execute(sql + """EXISTS (SELECT 1 FROM events e WHERE e.scope_id=t.scope_id
+                AND e.trace_id=t.trace_id AND e.kind='relation'
+                AND json_extract(e.payload,'$.parent') IN (""" + ",".join("?" for _ in parents)
+                              + ")) ORDER BY t.trace_id LIMIT 129", (*bounds, *sorted(parents))):
+            read(row, False)
+    if len({s.identity.trace_id for s in streams}) != len(streams):
+        raise StoreError("corrupt")
+    return tuple(streams)
+
+
+def read_task(workspace: Path, origin: str, trace_id: str) -> TaskSnapshot:
+    if origin not in ("cli", "web") or not _ID.fullmatch(trace_id):
+        raise StoreError("not_visible")
+    try:
+        binding = load_binding(workspace, domain=origin, reading=True)
+        if binding is None or not binding.database.exists():
+            raise StoreError("not_visible")
+        streams, file_id = _read(binding, "task", trace_id)
+        if binding != load_binding(workspace, domain=origin, reading=True):
+            raise StoreError("stale")
+        return TaskSnapshot(binding.instance.hex, binding.epoch, streams, file_id)
+    except StoreError:
+        raise
+    except sqlite3.OperationalError as exc:
+        code = "limit_exceeded" if "interrupt" in str(exc) else "busy" if "locked" in str(exc) else "unavailable"
+        raise StoreError(code) from None
+    except (sqlite3.DatabaseError, ValueError, KeyError, TypeError, RecursionError):
+        raise StoreError("corrupt") from None
+    except Exception:
+        raise StoreError("unavailable") from None
+
+
 def _query(db, binding, action, trace_id):
     observed, cutoff = db.execute("SELECT observed_ns,cutoff_ns FROM meta").fetchone()
     now = time_ns()
     bounds = max(_number(cutoff), now-binding.days*DAY), max(now, _number(observed))
+    if action == "task":
+        return _task_snapshot(db, binding, trace_id, bounds)
     if action == "status":
         counts = dict(db.execute(_WINDOW + "SELECT effective,count(*) FROM visible GROUP BY effective", bounds))
         if not counts.keys() <= {"open","partial","complete","damaged"}:
@@ -195,6 +329,9 @@ def _read(binding, action, trace_id):
     if header[:16] != b"SQLite format 3\0" or header[18:] != b"\1\1":
         raise StoreError("corrupt")
     with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True, timeout=0.05)) as db:
+        if action == "task":
+            deadline = monotonic() + 0.25
+            db.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
@@ -207,10 +344,16 @@ def _read(binding, action, trace_id):
             raise StoreError("corrupt") from None
     if directory != binding.check() or not os.path.samestat(before, path.stat()):
         raise ValueError
+    if action == "task":
+        if monotonic() > deadline:
+            raise StoreError("limit_exceeded")
+        return result, (before.st_dev, before.st_ino)
     return result
 
 
 def inspect(workspace: Path, action, trace_id=""):
+    if action not in ("status", "show", "list"):
+        return {"state": "not_visible"}
     if action == "show" and not _ID.fullmatch(trace_id):
         return {"state": "not_visible"}
     domains, rows = {}, []

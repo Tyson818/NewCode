@@ -1,0 +1,64 @@
+from contextlib import closing
+from dataclasses import replace
+import json
+import sqlite3
+from time import time_ns
+from uuid import uuid4
+
+import pytest
+
+from newcode.trace.reader import read_task, inspect
+from newcode.trace.store import Store, StoreError
+from test_trace_persistence_round1 import facts
+from test_trace_scope import authorize
+from test_trace_store import rows
+
+
+def seed(tmp_path, monkeypatch, length=0, at=None):
+    b, = authorize(tmp_path, monkeypatch, read_origins=["cli"])
+    batch = facts(b, at or time_ns())
+    ident = batch[0].identity
+    events = [e.event for e in batch]
+    for n in range(length):
+        events.insert(-3, replace(events[2], event_id=uuid4(), kind="boundary", fields={"state": "guard"}))
+    events[-1] = replace(events[-1], fields={"expected":len(events), "lost":0})
+    data = [replace(batch[-1 if e.kind == "trace.seal" else 0],
+                    event=replace(e, seq=i, monotonic_ns=i)) for i, e in enumerate(events, 1)]
+    with closing(Store(b)) as db:
+        assert db.write(data) == 0
+    return b, ident.trace_id.hex
+
+
+def test_full_read_without_writes(tmp_path, monkeypatch):
+    b, key = seed(tmp_path, monkeypatch, 130)
+    before = {p:p.read_bytes() for p in b.database.parent.iterdir()}
+    assert len(inspect(b.workspace, "show", key)["events"]) == 128
+    stream, = read_task(b.workspace, "cli", key).streams
+    assert stream.events[-3].kind == "agent.terminal"
+    assert len(stream.events) == rows(b, "select count(*) from events")[0][0] == 136
+    assert before == {p:p.read_bytes() for p in b.database.parent.iterdir()}
+    for domain in ("web", "webhook"):
+        with pytest.raises(StoreError, match="not_visible"):
+            read_task(b.workspace, domain, key)
+    policy = b.root / "policy.json"
+    data = json.loads(policy.read_text())
+    data["bindings"][0]["read_origins"] = []
+    policy.write_text(json.dumps(data))
+    with pytest.raises(StoreError, match="not_visible"):
+        read_task(b.workspace, "cli", key)
+
+
+@pytest.mark.parametrize(("sql","reason"), [
+    ("UPDATE traces SET expires_ns=1", "not_visible"),
+    ("UPDATE events SET payload='{}' WHERE seq=2", "corrupt"),
+    ("DELETE FROM events WHERE seq=3", "corrupt"),
+    ("UPDATE traces SET constraints_json='[\"SECRET\"]'", "corrupt"),
+    ("PRAGMA user_version=2", "unsupported_version"),
+])
+def test_invalid_record(tmp_path, monkeypatch, sql, reason):
+    b, key = seed(tmp_path, monkeypatch)
+    with closing(sqlite3.connect(b.database)) as db:
+        db.execute(sql)
+        db.commit()
+    with pytest.raises(StoreError, match=reason):
+        read_task(b.workspace, "cli", key)
