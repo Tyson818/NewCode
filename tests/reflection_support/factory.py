@@ -58,7 +58,7 @@ class Replace(ReplaceInFileTool):
         return result
 
 
-def execute(b, case):
+def execute(b, case, audit=None):
     parts = case.split()
     kind = parts[0]
     path = b.workspace / "item.txt"
@@ -88,12 +88,15 @@ def execute(b, case):
     loop.session.session_id = uuid4().hex
     writer = Writer().attach(b)
     recorder = TraceRecorder(origin="cli", sink=writer)
-    constraints = ("verify",) if kind == "verify" else ()
+    # no_marker 缺 T1 的显式验证标志。no_strategy 保留该要求，仅缺宿主策略证明。
+    constraints = ("verify",) if kind == "verify" and "no_marker" not in parts else ()
     if "limited" in parts:
         constraints += ("limited_scope",)
+    started = monotonic()
     try:
         with recorder.capture(loop.session, constraints=constraints) as t:
             events = list(loop.run("PRIVATE_SENTINEL", trace=t))
+        elapsed = monotonic()-started
     finally:
         writer.close(deadline=monotonic()+5)
     assert len(loop.provider.requests) == len(batches)+1
@@ -102,6 +105,12 @@ def execute(b, case):
         assert confirmations and path.read_text() == "one old\ntwo old"
     snap = read_task(b.workspace, "cli", t.identity.trace_id.hex)
     assert snap.streams[0].integrity == "complete"
+    if audit is not None:
+        audit.update(elapsed=elapsed*1000, requests=len(loop.provider.requests),
+                     prompts=digest(tuple(str(m[0]) for m in loop.provider.requests)),
+                     confirmations=len(confirmations), actions=tuple(edit.matches),
+                     events=tuple(type(e).__name__ for e in events),
+                     content=digest(path.read_text()), checked=tuple(probe.checked))
     return snap, path.read_text(), edit.matches, probe.checked
 
 

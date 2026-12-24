@@ -1,6 +1,80 @@
 # T3 · Reflection Engine 技术方案
 
-**设计稿，尚无运行结果。** [需求](spec.md) · [任务](task.md) · [验收](checklist.md) · [总体架构](../architecture/architecture.md) · [安全边界](../architecture/security-boundaries.md) · [T2 实际接口](../T2-evaluation-engine/plan.md)
+**T3 实施记录。** [需求](spec.md) · [任务](task.md) · [验收](checklist.md) · [总体架构](../architecture/architecture.md) · [安全边界](../architecture/security-boundaries.md) · [T2 实际接口](../T2-evaluation-engine/plan.md)
+
+## 0. 实际使用与限制
+
+后文保留原设计。以本节和验收记录区分已实现、保守收缩和未实测内容。生产实现位于 `newcode/reflection/`。原有 AgentLoop、CLI/Web、评测和采集代码未改。没有模型、数据库写入器或常驻服务。
+
+### 本机入口
+
+在当前工作区执行 `python -m newcode.reflection status` 查看策略上限。`python -m newcode.reflection diagnose <trace_id> --origin cli` 或 `--origin web` 仅对当前用户已获读权限的证据有效。无须 API Key。默认两域 off，不会隐式创建配置或数据库。普通对话未携带宿主签发包，已获准的只读诊断显示 `diagnostic/no_contract`、`unknown` 和 `host_proof_required`。即使知道 trace_id，也不能从命令行申请业务候选。
+
+可选用户策略位于 `~/.newcode/self-improvement/reflection-policy.json`，要求私有路径、权限与 T1 一致。下面只展示字段，实例、代次和域须匹配 T1 的本机登记。启用或收紧由本人决定。generation 为独立正整数，撤权、重新授权必须递增。切换策略应关闭旧宿主，未配置时不启用。
+
+```json
+{"version":1,"enabled":true,"bindings":[
+  {"instance":"<T1 实例的 32 位十六进制 ID>","epoch":1,"origin":"cli","generation":1,"mode":"manual"}
+]}
+```
+
+### 受信宿主接入
+
+第一轮整改复核了产品调用点。普通 CLI 对话、Web 请求及任务结束回调均未装配 ReflectionHost。Web 域只有上述本机诊断途径，网页没有候选入口。用户启用策略只是给出上限，不能使普通任务自动产生候选。正式链路仍需可信代码确认本人许可和所有输入谱系、在执行前冻结目标，执行中记录真实状态、策略与独立验收，分开保存签发清单和投递结果，在 T1 提交后重算 T2 并负责撤权。任一环节欠缺时保持关闭或仅诊断。测试侧预览不具备交接资格。
+
+`newcode.reflection.service.ReflectionHost.open(workspace, origin)` 返回当前域宿主或 None。进程限一个活跃实例，域切换须关闭旧实例。装配和策略重读不在业务线程执行。后台不扫描对话。示意中的对象由实际业务宿主提供，严禁从展示结果、用户输入或外部字典构造。
+
+```python
+from newcode.reflection.service import ReflectionHost
+
+# 以下回调由可信宿主对接。授权及材料均由宿主提供，不从聊天补签。
+def opening(host, identity, frozen_goal, provenance):
+    if host is not None:
+        return host.begin(identity, frozen_goal, provenance)
+
+
+def sealed(host, grant, snapshot, commitments, observations, report, user_requested):
+    if host is None or grant is None:
+        return None, None
+    job, state = host.on_task_finished(grant, snapshot, commitments, observations, report)
+    if job is not None and state.outcome == "queued":
+        return job, None
+    if job is not None and state.reason == "manual" and user_requested:
+        return None, host.reflect_once(job)
+    return None, None
+
+
+host = ReflectionHost.open(workspace, origin)  # 进程装配一次，关闭模式复用 None
+try:
+    # 示意已有的业务调度器。无论反思能否运行，业务照常执行一次。
+    run_existing_host(host, opening, sealed)
+finally:
+    if host is not None:
+        host.close()
+```
+
+这里的 `run_existing_host` 是调用方的调度循环占位符。开轮回调仅用于已获准的直接任务。把返回的 grant 保存在对应任务上下文，由独立封口线程调用 sealed，不能在 AgentLoop 内执行。Auto 返回的 job 由调用方在后续安全点用 `host.take(job)` 非阻塞检查结果可用性，未完成返回 None，实际领取需要重新读证据，须在业务线程之外执行。本人撤销时立刻 `grant.revoke()`。切换策略、主体或域需撤销旧许可并关闭旧宿主，再按新策略装配。禁止每任务重建宿主来绕过冷却或预算。重复打开不会返回可供另一调用者复用的授权。
+
+- 受信调用者负责从当前操作者、实际输入祖先和子流确认 `Provenance`。principal 绑定 T1 workspace key，origins 按来源列全，必须同一直接业务域，purpose 为 direct_business，depth 为 0。它是进程内信任约定，不抗恶意同进程伪造。许可有效期最长一小时。宿主应把来源删除、权限更新与会话切换同步到撤权。未接入此能力的宿主不得申请许可。
+- 每段在投递前保存 `Commitment(goal, manifest, digest(sorted_actions), strategies)`。动作按 T2 canonical 排序，manifest 包含目标摘要和显式编号 ReceiptSeal 清单。策略使用工具和独立检查器直接证明的有限事实。`prepare` 只保留完整 T2 规范报告摘要和冻结观测，不保留原报告字典。`on_task_finished` 串联 prepare 和 try_submit，前者可做规范编码，后者只作非阻塞投递。任务前台禁止执行封存或反思。无权、过载或未成功提交时不补跑。
+- 首版要求单一可解释的操作链，归因动作限定在末根 Trace 内。可复核前缀，不能从跨轮改写拼接解法。多检查面有明确 verify 和实写但缺策略证明时进入分析后放弃。没有此类标记的普通成功直接跳过。早期凭据、共享流、权限或状态含混会压低覆盖率。架构提示限宿主证据缺失等固定代码。
+- `Result` 单列耗时和零模型量。非候选返回最小 Decision。完整报告将引用集中在 evidence，claim 通过本地键关联，支持与反证可重叠。counter 的 prior_failure 表示旧做法失败，failed_delivery 反对已经成功的说法。仅有引用一致性复核 `consistent`，没有 T4 发布、存储、删除登记或跨进程去重。候选是进程内审阅对象，不提供外部报告导入。
+- 开销统计、限流和冷却为当前宿主生命周期内的约束。未取结果和排队输入共用 8 MiB 规范字节上限，非整个 Python 进程内存限制。关停时后台 join 最多请求 60 ms，为总计 100 ms 留出调度余量。操作系统调用不能强杀。
+
+### 最终定向整改 · 策略引用
+
+1. 先核对归属，再核对证明。按段末根 Trace、目标和前后动作序号排除无关策略。没有触及该目标任何实际动作的声明不改变作业键、报告、候选或引用序号。保留原始材料的容量计费。涉及当前动作却错态、错序或缺少另一端的正向声明留待规则复核，不能简单过滤掉反证。
+2. N1 和 N2 只证明定位失败，不能同时证明成功唯一替换或已完成多面验证。若同链上有这类声明，返回 `abstained/counterevidence`。单次失败缺少后续动作也不查找不存在的事件。普通无标记失败仍可提出停止或确认建议。
+3. R1 仅接收与最后失败和真实唯一替换相符的 `unique_context`。只有已触发并绑定同一调整的 `explicit_correction` 可并列。S1 仅接收与先写后验、同态命令和完整独立验收一致的 `independent_surfaces`。同一动作对上的竞争、缺项或状态冲突不能靠投递顺序消解。
+4. 规则返回的 Finding 显式携带核验过的策略，报告不再遍历全部输入标记。独立评分器从根轮事件重建工具、迭代、返回、写入、验证命令和目标状态，重新判定策略类别及引用。变异测试覆盖错误策略被生成器和生产重建同时采信的情形。以上处理不改变宿主授权、T1 隐私或 T2 结论。
+
+### 第一轮整改后的证据语义
+
+- `StrategyFact.checks` 排序，`Commitment.strategies` 按结构去重、排序。不同内容的必需策略不能选一条冒充唯一证明。纠正意图在计算材料摘要前限于本段末根轮相邻的反馈调整，核对前后序号、位置、检查集合、目标、状态和操作变化。无关意图不参与作业及报告身份。进入触发前再核对 T1 任务与根轮、T2 封存绑定、同组实际调用、许可、先后迭代和 adjusted。有效的本人纠正也列入策略引用。策略集合的规范化不重排真实事件、轮、祖先或快照时序。
+- 来源层仍逐快照检查封存清单、硬性条件和冲突。只有同一失败阶段内、失败动作之后且与动作不同位置、同一失败状态的早期独立交付失败能作为 N1/R1 前缀。复验与终验均需严格晚于纠正，按 T2 最早合格引用核对，后续同对象反证仍否决。S1 两个独立交付检查都要严格晚于命令。敏感文件摘要缺失时不补推替换次数。
+- Claim 增加宿主位置。R1 的问题和直接原因限于首次失败，另列实际唯一替换、最早复验与最终交付。首次复验也可恰是终验，两个角色指向同一签发号时只列一次证据。推断只使用本段相关链，其他项及历史安全凭据保留在候选审计范围。旧失败支持局部错误，同时反驳旧做法已经成功，不能当作新做法无效的证据。未知不提供支持。报告由源码摘要区分新旧语义。
+- 放弃码包括 `insufficient_evidence`（缺动作或直接写入摘要）、`state_mismatch`（状态或检查不符）、`untrusted_source`（动作来源不可信）、`insufficient_chain`（时序或因果链缺口）、`counterevidence`（存在相反结果或竞争证明）。来源资格、清单缺件和硬违规在此前拒绝或诊断。任何码都不附用户正文。
+- 显式 Off 仍检查用户策略权限、路径、结构和唯一性。当前域无可启用绑定时跳过 T1 策略解析。启用、取证、撤销与领取不复用过期授权。作业键和计费字节复用同一次规范编码。
 
 ## 1. 源码复核与设计取舍
 
