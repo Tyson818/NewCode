@@ -46,6 +46,8 @@ class ReflectionHost:
 
     @classmethod
     def open(cls, workspace, origin="cli"):
+        if _OWNER.locked():
+            return None
         access = policy(workspace, origin)
         if access is None or not _OWNER.acquire(False):
             return None

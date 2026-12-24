@@ -43,10 +43,7 @@ def policy(workspace: Path, origin="cli"):
         require(set(config) == {"version", "enabled", "bindings"} and number(config["version"])
                 and config["version"] == 1 and config["enabled"] is True
                 and type(config["bindings"]) is list and len(config["bindings"]) <= 64)
-        b = load_binding(workspace, domain=origin, reading=True)
-        if not b:
-            return None
-        match, seen = None, set()
+        active, seen = {}, set()
         for row in config["bindings"]:
             require(set(row) == {"instance", "epoch", "origin", "generation", "mode"}
                     and identifier(row["instance"]) and number(row["epoch"], 1)
@@ -55,9 +52,16 @@ def policy(workspace: Path, origin="cli"):
             key = row["instance"], row["origin"]
             require(key not in seen)
             seen.add(key)
-            if key == (b.instance.hex, origin) and row["epoch"] == b.epoch and row["mode"] != "off":
-                match = Policy(b, row["mode"], row["generation"], digest((before, config)))
-        return match
+            if row["origin"] == origin and row["mode"] != "off":
+                active[row["instance"]] = row
+        # 全域关闭时没有可授权的目标，不探测 T1 工作区或读取其策略。
+        if not active:
+            return None
+        b = load_binding(workspace, domain=origin, reading=True)
+        row = active.get(b.instance.hex) if b else None
+        if row and row["epoch"] == b.epoch:
+            return Policy(b, row["mode"], row["generation"], digest((before, config)))
+        return None
     except Exception:
         return None
 

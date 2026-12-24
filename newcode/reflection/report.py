@@ -98,6 +98,7 @@ class Claim:
     criterion: int
     target: int
     state: int
+    position: int
     support: tuple[str, ...]
     counter: tuple[str, ...]
 
@@ -146,14 +147,14 @@ def _source(view):
     return SourceRef(view.bundle.scope, *view.identity, r["origin"], r["task_id"], p.goal.assignment,
                      tuple(r["runs"]), p.manifest.turns[-1][0],
                      tuple((e["trace"], e["turn"]) for e in r["execution"]),
-                     r["goal_revision"], r["cutoff"], digest(m.commitments), r["input_digest"],
+                     r["goal_revision"], r["cutoff"], digest(m.scoped_commitments), r["input_digest"],
                      r["report_id"], r["report_schema"], r["engine_version"], r["ruleset"],
                      r["ruleset_digest"], r["implementation_digest"], r["metrics_version"],
                      r["checker_version"], r["manifest_version"], r["contract_version"],
                      digest(m.provenance), m.generation)
 
 
-def _references(view):
+def _references(view, finding):
     index = view.report["evidence"]
     events = {reference(e): e for stream in view.bundle.streams for e in stream.events}
     p = view.bundle.final
@@ -172,12 +173,12 @@ def _references(view):
             if event.kind in ("tool.proposed", "permission.decision", "tool.enter",
                               "tool.return", "command", "file.write"):
                 polarity = "prior_failure" if event.kind == "tool.return" and not call["ok"] else "support"
-                refs.append(EvidenceRef(key, event.kind, event.event_version, a.position, polarity))
-    for i, fact in enumerate(view.material.commitments[-1].strategies):
-        if fact.kind != "explicit_correction":
-            refs.append(EvidenceRef(f"strategy:{i}", fact.kind, fact.version,
-                                    actions[fact.trace, fact.after_seq].position, "support",
-                                    content_digest=digest(fact)))
+                refs.append(EvidenceRef(key, event.kind, event.event_version, a.position, polarity,
+                                        state=a.state))
+    for i, fact in enumerate(finding.strategies):
+        refs.append(EvidenceRef(f"strategy:{i}", fact.kind, fact.version,
+                                finding.last.position, "support",
+                                content_digest=digest(fact), state=fact.after_state))
     for packet in view.bundle.observations:
         for i, r in enumerate(packet.receipts):
             key = f"check:{packet.manifest.turns[-1][1]}:{i}"
@@ -187,13 +188,47 @@ def _references(view):
                                     "failed_delivery" if r.observed == "fail" else "support",
                                     r.receipt_id, r.stamp.content_digest, r.target_state))
     need(len(refs) <= 64 and len({ref.ref for ref in refs}) == len(refs))
-    return tuple(refs)
+    # 各段位置编号相互独立，仅在归因段内按位置稳定排序。
+    prefix = {f"check:{p.manifest.turns[-1][1]}:{i}"
+              for p in view.bundle.observations[:-1] for i in range(len(p.receipts))}
+    return tuple(e for e in refs if e.ref in prefix) + tuple(sorted(
+        (e for e in refs if e.ref not in prefix), key=lambda e: e.position))
+
+
+def _claims(view, finding, refs, template, uncertainty):
+    first, last = finding.first, finding.last
+    packet = view.bundle.final
+    related = {f"check:{last.trace}:{i}" for i, r in enumerate(packet.receipts)
+               if r.key in (first.criterion, last.criterion) and r.target == last.target}
+    chain = tuple(e.ref for e in refs if e.kind != "check" or e.ref in related)
+    actions = tuple(e.ref for e in refs if e.kind != "check")
+    onset = tuple(e.ref for e in refs if e.kind != "check" and e.position == first.position)
+
+    def claim(level, code, action, support, position=None):
+        return Claim(level, code, action.criterion, action.target, action.state,
+                     action.position if position is None else position, support, ())
+
+    # 旧定位失败是局部错误的正证，不能用纠正后的状态解释它。
+    recovery = finding.rule == "R1"
+    positive = finding.rule == "S1"
+    yield claim("fact", template.problem, first if recovery else last, onset if recovery else actions)
+    yield claim("direct", finding.cause, last if positive else first, actions if positive else onset)
+    if recovery:
+        change = tuple(e.ref for e in refs if e.kind != "check" and e.position == last.position)
+        yield claim("fact", "unique_replacement", last, change)
+        by_ref = {e.ref: e for e in refs}
+        for code, ref in (("recheck_passed", finding.recheck), ("final_passed", finding.final)):
+            yield claim("fact", code, last, (ref,), by_ref[ref].position)
+    # 旧失败反驳的是旧做法可用，并不反驳“调整后观察到通过”。未知项不作证据。
+    yield claim("inference", template.possible_cause, last, chain)
+    yield claim("unknown", uncertainty, last, ())
 
 
 def _build(view, decision):
-    rule, cause, action = derive(view, decision)
+    finding = derive(view, decision)
+    rule, cause = finding.rule, finding.cause
     source = _source(view)
-    refs = _references(view)
+    refs = _references(view, finding)
     rid = digest(("reflection", 1, REVISION, source))
     template = TEMPLATES[rule]
     support = tuple(e.ref for e in refs)
@@ -208,9 +243,7 @@ def _build(view, decision):
                                     uncertainty=uncertainty,
                                     suggested_scope=(source.instance, source.origin, source.scope))
     candidate = replace(candidate, candidate_id=digest(("candidate", candidate)))
-    claims = tuple(Claim(level, code, action.criterion, action.target, action.state, support, counter)
-                   for level, code in (("fact", template.problem), ("direct", cause),
-                                       ("inference", template.possible_cause), ("unknown", uncertainty)))
+    claims = tuple(_claims(view, finding, refs, template, uncertainty))
     report = ReflectionReport(rid, source, decision.verdict, decision.triggers, decision.reason,
                               claims, refs, candidate)
     need(len(canonical(report)) <= 32768)
@@ -223,8 +256,8 @@ def analyze(view):
         return decision
     try:
         return _build(view, decision)
-    except Insufficient:
-        return replace(decision, outcome="abstained", reason="insufficient_chain",
+    except Insufficient as exc:
+        return replace(decision, outcome="abstained", reason=str(exc),
                        review_hint="check_action_state")
 
 

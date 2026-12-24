@@ -1,7 +1,8 @@
 """受控宿主的进程内契约。没有从外部文件导入业务证明的入口。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from hashlib import sha256
 from threading import Event
 
 from newcode.evaluation.contracts import (
@@ -11,7 +12,7 @@ from newcode.evaluation.evidence import Observations
 from newcode.trace.types import Identity
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, order=True)
 class StrategyFact:
     kind: str
     trace: str
@@ -32,6 +33,15 @@ class StrategyFact:
         require(number(self.before_state) and number(self.after_state) and self.before_seq < self.after_seq)
         require(type(self.checks) is tuple and 0 < len(self.checks) <= 64
                 and all(number(i, 1) for i in self.checks) and len(set(self.checks)) == len(self.checks))
+        object.__setattr__(self, "checks", tuple(sorted(self.checks)))
+
+    def matches(self, before, after):
+        return (self.trace == before.trace == after.trace
+                and (self.before_seq, self.after_seq) == (before.seq, after.seq)
+                and before.position < after.position
+                and self.key == after.criterion and self.target == before.target == after.target
+                and (self.before_state, self.after_state) == (before.state, after.state)
+                and self.checks == tuple(sorted(after.checks or ())))
 
 
 @dataclass(frozen=True)
@@ -47,8 +57,43 @@ class Commitment:
         require(self.manifest.goal_digest == digest(self.goal))
         require(type(self.strategies) is tuple and len(self.strategies) <= 16
                 and all(type(s) is StrategyFact for s in self.strategies))
+        object.__setattr__(self, "strategies", tuple(sorted(set(self.strategies))))
         require(type(self.actions_digest) is str and len(self.actions_digest) == 64
                 and all(c in "0123456789abcdef" for c in self.actions_digest))
+
+    def bound(self, packet):
+        """外来的可选纠正意图不进入本包身份。必需的策略证明仍须在归因时逐项验证。"""
+        if not any(f.kind == "explicit_correction" for f in self.strategies):
+            return self
+        _, trace, revision = self.manifest.turns[-1]
+        actions = sorted((a for a in packet.actions if a.trace == trace), key=lambda a: a.position)
+        pairs = {(a.seq, b.seq): (a, b) for a, b in zip(actions, actions[1:])}
+
+        def belongs(f):
+            if f.kind != "explicit_correction":
+                return True
+            pair = pairs.get((f.before_seq, f.after_seq))
+            if not pair or f.trace != trace or self.goal.revision != revision:
+                return False
+            a, b = pair
+            return (f.matches(a, b) and b.feedback and b.position < self.manifest.cutoff
+                    and a.criterion == f.key and a.equivalence != b.equivalence
+                    and tuple(sorted(a.checks or ())) == f.checks
+                    and any(c.key == f.key and c.target == f.target and tuple(sorted(c.checks)) == f.checks
+                            for c in self.goal.criteria))
+
+        facts = tuple(f for f in self.strategies if belongs(f))
+        return self if facts == self.strategies else replace(self, strategies=facts)
+
+    def scoped(self, packet):
+        """只排除不属于本段动作的声明。触及任一端的错态、缺另一端等仍须查反证。"""
+        if not self.strategies:
+            return self
+        trace = self.manifest.turns[-1][1]
+        targets = {(a.target, a.seq) for a in packet.actions if a.trace == trace}
+        facts = tuple(f for f in self.strategies if f.trace == trace and
+                      ((f.target, f.before_seq) in targets or (f.target, f.after_seq) in targets))
+        return self if facts == self.strategies else replace(self, strategies=facts)
 
 
 @dataclass(frozen=True)
@@ -80,6 +125,10 @@ class Material:
     size: int = field(init=False)
     key: str = field(init=False)
 
+    @property
+    def scoped_commitments(self):
+        return tuple(c.scoped(p) for c, p in zip(self.commitments, self.observations, strict=True))
+
     def __post_init__(self):
         require(type(self.first) is Identity and type(self.provenance) is Provenance
                 and number(self.generation, 1) and type(self.ruleset) is str and self.ruleset in ("v1", "v2"))
@@ -87,12 +136,19 @@ class Material:
                 and len(self.commitments) == len(self.observations) <= 128)
         require(all(type(p) is Observations for p in self.observations)
                 and all(type(c) is Commitment for c in self.commitments))
-        data = (self.first, self.provenance, self.generation, self.snapshot_digest,
-                self.commitments, self.observations, self.ruleset, self.report_digest)
-        size = len(canonical(data))
+        object.__setattr__(self, "commitments", tuple(c.bound(p) for c, p in
+                                                     zip(self.commitments, self.observations, strict=True)))
+        def encode(seals):
+            return canonical((self.first, self.provenance, self.generation, self.snapshot_digest,
+                              seals, self.observations, self.ruleset, self.report_digest))
+
+        # 调度和报告使用同一范围，容量仍按实际保留的全部输入计算。
+        scoped = self.scoped_commitments
+        encoded = encode(scoped)
+        size = len(encoded) if scoped == self.commitments else len(encode(self.commitments))
         require(size <= 2 << 20)
         object.__setattr__(self, "size", size)
-        object.__setattr__(self, "key", digest(data))
+        object.__setattr__(self, "key", sha256(encoded).hexdigest())
 
 
 @dataclass(frozen=True, eq=False)
