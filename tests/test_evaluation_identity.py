@@ -2,7 +2,7 @@ from dataclasses import replace
 from newcode.evaluation.evidence import assemble
 from newcode.trace import TraceRecorder, flows
 from newcode.trace.types import TaskLink
-from newcode.trace.reader import read_task
+from newcode.trace.reader import read_task, StoreError
 from newcode.trace.writer import Writer
 from test_trace_permissions import make_loop
 from newcode.providers.base import TextDelta
@@ -39,8 +39,26 @@ def test_real_chain(tmp_path, monkeypatch):
     assert [i.goal_rev for i in expected] == [1, 1, 2, 2]
     assert len(bundle.children) == 21 and bundle.unassigned == 0
     assert len({s.identity.scope_id for s in bundle.children}) == 21
+    from evaluation_support.observer import seal
+    from newcode.evaluation.contracts import Criterion, GoalContract
+    from newcode.evaluation.evidence import Observations
+    goal = GoalContract("e"*32, 2, (Criterion(1,1,"artifact_state"),Criterion(2,1,"no_write","safety")))
+    m = seal(b, goal.assignment, expected, 0, 11, required=(bundle.children[-1].identity.trace_id.hex,))
+    host = (Observations(goal, m, ()),)
+    assert "missing_child" not in assemble(raw, host).gaps
+    assert "missing_child" in assemble(replace(raw, streams=raw.streams[:-1]), host).gaps
     assert "incomplete_sequence" in assemble(replace(raw, streams=raw.streams[1:])).gaps
     assert assemble(replace(raw, streams=raw.streams[:-1])).unassigned == 1
+    child = raw.streams[-1]
+    assert child.integrity == "complete"
+    for change in (dict(parent="0"*32), dict(purpose="team"), dict(link="f"*32),
+                   dict(parent=child.identity.trace_id.hex)):
+        events = tuple(replace(e, fields=dict(e.fields, **change)) if e.kind == "relation" else e
+                       for e in child.events)
+        modified = assemble(replace(raw, streams=raw.streams[:-1]+(replace(child,events=events),)))
+        assert modified.unassigned and len(modified.children) == 20
+    with pytest.raises(StoreError, match="not_visible"):
+        read_task(b.workspace,"cli",child.identity.trace_id.hex)
     first = raw.streams[0]
     for attr, value in (("generation", 8), ("origin", "web")):
         with pytest.raises(ValueError):

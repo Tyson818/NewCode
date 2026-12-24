@@ -55,7 +55,8 @@ def analyze(bundle, calls):
     for key, records in bound.items():
         last = None
         seen = set()
-        for position, a, packet, call, category in sorted(records, key=lambda row: row[0]):
+        ordered = sorted(records, key=lambda row: row[0])
+        for offset, (position, a, packet, call, category) in enumerate(ordered):
             if position in seen:
                 if last:
                     last["uncertain"] = True
@@ -74,13 +75,18 @@ def analyze(bundle, calls):
                 last["uncertain"] = True
             if not last["attempts"]:
                 kind = "first"
-            elif not a.feedback or last["uncertain"]:
+            elif not a.feedback or last["uncertain"] or (offset and
+                    ordered[offset-1][3]["trace"] == call["trace"] and "iteration" in call
+                    and ordered[offset-1][3]["iteration"] == call["iteration"]):
                 kind = "repeat_unknown"
             elif a.subtype == "backoff":
                 kind = "backoff"
             elif active.get(key) == fp and category:
                 kind = "ineffective_repeat"
                 last["repeats"] += 1
+            elif (not category and active.get(key) and active[key][-2:] == fp[-2:]
+                  and a.subtype != "changed" and active[key][-3] != "backoff"):
+                kind = "repeat_unknown"
             else:
                 kind = "adjusted"
             active[key] = fp
@@ -89,13 +95,15 @@ def analyze(bundle, calls):
             if kind != "adjusted" or category or call["ok"] is not True:
                 continue
             item = next(c for c in packet.goal.criteria if c.key == a.criterion)
+            next_position = ordered[offset+1][0] if offset+1 < len(ordered) else packet.manifest.cutoff+1
             checks = [(i, r) for i, r in receipts(packet, item)
                       if r.position >= position and set(r.checks) == set(item.checks)
-                      and r.snapshot <= packet.manifest.snapshot]
+                      and r.position < next_position and r.snapshot <= packet.manifest.snapshot]
             if checks:
                 earliest = min(r.position for _, r in checks)
                 same = [(i, r) for i, r in checks if r.position == earliest]
-                if all(r.observed == "pass" for _, r in same):
+                if all(r.observed == "pass" for _, r in same) and not any(
+                        r.observed != "pass" and r.snapshot == same[0][1].snapshot for _,r in checks):
                     last.update(recovered=True, recovery_ref=f"check:{key[0]}:{same[0][0]}",
                                 recovery_position=earliest)
                     last = None
@@ -103,6 +111,12 @@ def analyze(bundle, calls):
     for stream in bundle.streams:
         for e in stream.events:
             f = e.fields
+            if e.kind == "request.end" and f["state"] != "ok":
+                signals.append(dict(category="provider", actor="provider", code=f["state"],
+                                    refs=[f"{e.trace_id.hex}:{e.seq}:{e.event_id.hex}"]))
+            if e.kind == "command" and f.get("verification") == "reported_fail":
+                signals.append(dict(category="verification", actor="unknown", code="reported_fail",
+                                    refs=[f"{e.trace_id.hex}:{e.seq}:{e.event_id.hex}"]))
             if e.kind == "agent.terminal" and f["reason"] != "final_answer":
                 reason = f["reason"]
                 provider = reason.startswith("provider") or reason == "empty_response"
@@ -111,6 +125,6 @@ def analyze(bundle, calls):
                                     code=reason, refs=[f"{e.trace_id.hex}:{e.seq}:{e.event_id.hex}"]))
     return dict(version=1, signals=signals, groups=groups,
                 repeat_unknown=any(g["uncertain"] for g in groups) or
-                any(s["category"] not in ("access", "control", "provider", "environment")
+                any(s["category"] not in ("access", "control", "provider", "environment", "verification")
                     and (s["refs"][0].split(":")[0], int(s["refs"][0].split(":")[1])) not in actions
                     for s in signals))

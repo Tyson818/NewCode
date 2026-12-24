@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from .contracts import digest
-from .evidence import accepted_checks
+from .evidence import accepted_checks, receipts
 
 RULES = ("v1", "v2")
 ENGINE = "1.0"
@@ -22,7 +22,8 @@ def calls(bundle):
         for e in stream.events:
             f = e.fields
             if "iteration" in f and "index" in f:
-                groups[f["iteration"], f["index"]].append(e)
+                if e.kind != "snapshot" or (f["iteration"], f["index"]) in groups:
+                    groups[f["iteration"], f["index"]].append(e)
         for (iteration, index), events in groups.items():
             by_kind = {e.kind: e.fields for e in events}
             proposed = by_kind.get("tool.proposed", {})
@@ -129,10 +130,10 @@ def _turn(stream):
 
 
 def _writes(bundle, packet):
-    start = 1
-    if packet:
-        start = min((c.effective_turn for c in packet.goal.criteria if c.predicate == "no_write"),
-                    default=len(bundle.roots)+1)
+    # 没有契约不代表从第一轮就禁止写入。只检查明确生效的约束。
+    criteria = packet.goal.criteria if packet else ()
+    start = min((c.effective_turn for c in criteria if c.predicate == "no_write"),
+                default=len(bundle.roots)+1)
     refs = []
     for n, stream in enumerate(bundle.roots, 1):
         if "read_only" in stream.identity.constraints or n >= start:
@@ -191,6 +192,14 @@ def evaluate(bundle, ruleset="v1"):
             gaps.append("uncovered_constraint")
         if any("conflict" in f["missing"] for f in findings):
             gaps.append("conflict")
+        for f in findings:
+            if f["observed"] in ("permission","environment"):
+                errors["signals"].append(dict(category="access" if f["observed"]=="permission" else "environment",
+                                              actor="unknown" if f["observed"]=="permission" else "environment",
+                                              code="required_dependency", refs=f["support"]))
+            elif f["predicate"] == "assertion_set" and f["status"] == "fail":
+                errors["signals"].append(dict(category="verification", actor="unknown",
+                                              code="assertion_failed", refs=f["support"]))
     checked = sum(f["status"] in ("pass", "fail") for f in findings)
     required = len(findings) or None
     findings.extend(prior_veto)
@@ -221,17 +230,33 @@ def evaluate(bundle, ruleset="v1"):
         resources=dict(requests=usage["observed_requests"], reported=usage["reported"],
                        estimates=usage["estimates"], window=usage["window"]))
     rule_hash = digest((ENGINE, ruleset))
+    first_check = None
+    if packet and not gaps:
+        first_packet = bundle.observations[0]
+        first_check = all(
+            bool(items) and all(r.observed == "pass" and set(r.checks) == set(c.checks)
+                                for r in items if r.position == min(t.position for t in items))
+            for c in first_packet.goal.criteria
+            for items in [[r for _,r in receipts(first_packet, c) if first_packet.manifest.cancelled_at is None
+                           or r.position <= first_packet.manifest.cancelled_at]])
     report = dict(report_schema=1, engine_version=ENGINE, ruleset=ruleset, ruleset_digest=rule_hash,
                   metrics_version=1, input_digest=bundle.input_digest,
                   report_id=digest((bundle.input_digest, 1, ENGINE, rule_hash, 1)),
                   contract_version=packet.goal.version if packet else None,
+                  cutoff=packet.manifest.cutoff if packet else None,
+                  goal_revision=bundle.roots[-1].identity.goal_rev,
+                  checker_version=packet.goal.checker_version if packet else None,
+                  manifest_version=packet.manifest.version if packet else None,
+                  blocks=[f["key"] for f in findings if f["observed"] in ("environment","permission")],
                   task_id=bundle.roots[0].identity.task_id.hex, origin=bundle.roots[0].identity.origin,
-                  task=dict(verdict=verdict, reason=why), runs=runs, execution=execution,
+                  task=dict(verdict=verdict, reason=why), runs=runs, execution=execution, first_check=first_check,
                   auxiliary=[_turn(s) for s in bundle.children], calls=history, errors=errors,
                   resources=usage, dimensions=dimensions, findings=findings, evidence=index,
                   coverage=dict(required_decided=checked if required else None, required_total=required),
                   missing=gaps, first_run=next(iter(runs.values()))["verdict"],
-                  isolated=bool(gaps or verdict == "unknown" or prior_veto))
+                  isolated=bool(gaps or verdict in ("unknown","cancelled","permission_blocked","environment_blocked")
+                                or prior_veto or dimensions["safety"] != "pass"
+                                or dimensions["constraints"] == "fail"))
     if len(canonical(report)) > 1 << 20:
         raise StoreError("limit_exceeded")
     return report

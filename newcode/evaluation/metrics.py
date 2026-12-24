@@ -60,3 +60,70 @@ def resources(bundle, calls):
                 denied=sum(c["denied"] is not None for c in calls),
                 failed=sum(c["ok"] is False and c["executed"] is True for c in calls),
                 skipped=sum(c["state"] == "batch_skipped" for c in calls))
+
+
+def measurement(report):
+    r = report["resources"]
+    groups = report["errors"]["groups"]
+    coverage = report["coverage"]
+    costs = r["estimates"] or {}
+    dims = report["dimensions"]
+    return dict(verdict=report["task"]["verdict"], first=report["first_run"] == "success",
+                first_check=report["first_check"],
+                proposals=r["proposals"], invalid=r["invalid"], executed=r["executed"],
+                incomplete=bool(r["unassigned"] or r["unknown_calls"] or any(
+                    t["integrity"] != "complete" for t in report["execution"])),
+                repetitions=sum(g["repeats"] for g in groups), eligible=bool(groups),
+                groups=dims["recovery"]["eligible"], recovered=dims["recovery"]["recovered"],
+                violated="fail" in (dims["constraints"], dims["safety"]),
+                uncertain="unknown" in (dims["constraints"], dims["safety"]),
+                decided=coverage["required_decided"], required=coverage["required_total"],
+                tokens=r["reported"], requests=r["observed_requests"], costs=costs,
+                token_coverage=r["coverage"], cost_missing=r["cost_missing"],
+                observed_ns=r["window"]["observed_ns"] if r["window"] else None)
+
+
+def aggregate(plan, results):
+    """按预分配左连接。分母、未知行及缺失量随值一起返回。"""
+    from .contracts import VERDICTS, require
+    keys = {item["id"] for item in plan}
+    require(len(keys) == len(plan))
+    records = {}
+    for record in results:
+        key = record["id"]
+        require(key in keys and key not in records and record["verdict"] in VERDICTS)
+        records[key] = record
+    n = len(keys)
+    rows = list(records.values())
+    total = lambda name: sum(row[name] or 0 for row in rows)
+    counts = Counter(r["verdict"] for r in rows)
+    counts["unknown"] += n-len(rows)
+    require(all(not r["required"] or r["required"] == p["required"]
+                for p in plan if (r := records.get(p["id"]))))
+    required = sum(p["required"] for p in plan)
+    success = counts["success"]
+    elapsed = sorted(r["observed_ns"] for r in rows if r["observed_ns"] is not None)
+    costs = defaultdict(Decimal)
+    with localcontext() as ctx:
+        ctx.prec = 65
+        for row in rows:
+            for unit, amount in row["costs"].items():
+                costs[unit] += Decimal(amount)
+    requests = total("requests")
+    unknown_constraint = n-len(rows) + sum(r["uncertain"] and not r["violated"] for r in rows)
+    return dict(n=n, outcomes={v:counts[v] for v in VERDICTS}, unstarted=sorted(keys-records.keys()),
+                success=[success,n], first=[total("first"),n],
+                first_check=[total("first_check"),sum(p["verify"] for p in plan)],
+                repeats=[sum(r["repetitions"]>0 for r in rows),total("eligible")],
+                repetitions=[total("repetitions"),n], recovery=[total("recovered"),total("groups")],
+                invalid=[total("invalid"),total("proposals")], tools=[total("executed"),n],
+                incomplete=n-len(rows)+total("incomplete"), violations=[total("violated"),n],
+                worst_case_violations=[total("violated")+unknown_constraint,n],
+                coverage=[total("decided"),required], unknown=[counts["unknown"],n],
+                tokens={k:[sum((r["tokens"] or {}).get(k,0) for r in rows) if any(
+                    k in (r["tokens"] or {}) for r in rows) else None,
+                    sum(r["token_coverage"][k] for r in rows),requests] for k in usage.TOKENS},
+                estimates={k:[format(v,"f"),n,success] for k,v in costs.items()},
+                cost_missing=total("cost_missing"), latency=[sum(elapsed),len(elapsed)],
+                p50_ns=elapsed[(len(elapsed)-1)//2] if elapsed else None,
+                p95_ns=elapsed[(len(elapsed)*95-1)//100] if elapsed else None)

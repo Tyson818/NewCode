@@ -96,7 +96,7 @@ def _related(roots, children):
                         for e in child.events)):
                 matches[link].append(child)
     linked = tuple(v[0] for v in matches.values() if len(v) == 1)
-    return linked, len(tickets) - len(linked) + len(children) - len(linked) + len(shared)
+    return linked, len(set(tickets) | shared) - len(linked) + len(children) - len(linked)
 
 
 def _host_binding(packet, scope, expected, prior):
@@ -117,7 +117,9 @@ def assemble(snapshot: TaskSnapshot, observations=()) -> Bundle:
     require(type(snapshot) is TaskSnapshot and type(observations) is tuple
             and len(observations) <= 128 and all(type(p) is Observations for p in observations))
     roots = tuple(s for s in snapshot.streams if s.foreground)
-    require(roots and len(snapshot.streams) <= 128)
+    require(roots and len(snapshot.streams) <= 128
+            and len({s.identity.trace_id for s in snapshot.streams}) == len(snapshot.streams))
+    require(sum(len(p.receipts)+len(p.actions) for p in observations) <= 256)
     first = roots[0].identity
     for s in snapshot.streams:
         i = s.identity
@@ -143,6 +145,12 @@ def assemble(snapshot: TaskSnapshot, observations=()) -> Bundle:
         m = packet.manifest
         if not m.sealed or not packet.goal.complete:
             gaps.add("unsealed")
+        if n and observations[n-1].goal.revision != packet.goal.revision:
+            previous = observations[n-1]
+            if (packet.goal.revision != previous.goal.revision + 1 or any(
+                    c.kind != "delivery" and c not in previous.goal.criteria
+                    and c.effective_turn <= len(previous.manifest.turns) for c in packet.goal.criteria)):
+                gaps.add("invalid_revision")
         if not set(m.required) <= {s.identity.trace_id.hex for s in children}:
             gaps.add("missing_child")
         if any(s.identity.goal_rev < packet.goal.revision for s in roots[:len(m.turns)]) and (
@@ -150,6 +158,9 @@ def assemble(snapshot: TaskSnapshot, observations=()) -> Bundle:
             gaps.add("missing_revision")
     if not observations or observations[-1].manifest.turns != expected:
         gaps.add("no_contract")
+    if any(e.kind == "agent.terminal" and e.fields["reason"] == "user_cancelled"
+           for e in roots[-1].events) and observations and observations[-1].manifest.cancelled_at is None:
+        gaps.add("unconfirmed_cancellation")
     key = (1, scope, snapshot.streams, observations, sorted(gaps))
     if len(canonical(key)) > 8 << 20:
         raise StoreError("limit_exceeded")

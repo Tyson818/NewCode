@@ -195,7 +195,7 @@ def _task_snapshot(db, binding, trace_id, bounds):
     remaining = 8 << 20
     count = 0
 
-    def read(row, foreground):
+    def read(row, foreground, *, dependency=False):
         nonlocal remaining, count
         if len(streams) >= 128:
             raise StoreError("limit_exceeded")
@@ -238,6 +238,10 @@ def _task_snapshot(db, binding, trace_id, bounds):
         state, _ = _integrity(row, events)
         if links != required or state == "damaged" or (state == "complete" and row["local_state"] != state):
             raise StoreError("corrupt")
+        if dependency:
+            if state != "complete" or required:
+                raise StoreError("corrupt")
+            return
         if (not events or events[0].kind != "trace.open" or len(events) < 2
                 or events[0].seq != 1 or events[1].seq != 2):
             raise StoreError("not_visible")
@@ -258,6 +262,22 @@ def _task_snapshot(db, binding, trace_id, bounds):
             raise StoreError("corrupt")
         read(row, True)
     parents = {s.identity.trace_id.hex for s in streams}
+    # links 与跨 scope 的分派不同。即使表中的状态未变，也重验必需叶子的事件。
+    checked = set()
+    for stream in streams:
+        if stream.integrity != "complete":
+            continue
+        for child in stream.required:
+            key = stream.identity.scope_id.hex, child
+            if key in checked:
+                continue
+            checked.add(key)
+            if len(checked) + len(streams) > 128:
+                raise StoreError("limit_exceeded")
+            leaf = db.execute(sql + "t.scope_id=? AND t.trace_id=?", (*bounds, *key)).fetchone()
+            if leaf is None:
+                raise StoreError("stale")
+            read(leaf, False, dependency=True)
     # 只有票据和父标识匹配才能关联。缺失或失效的必需链接只降低完整性。
     if any(e.kind == "dispatch" for s in streams for e in s.events):
         for row in db.execute(sql + """EXISTS (SELECT 1 FROM events e WHERE e.scope_id=t.scope_id

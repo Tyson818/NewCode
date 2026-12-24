@@ -1,5 +1,6 @@
 """显式只读入口。不要回显非法参数和异常正文。"""
 from pathlib import Path
+import sqlite3
 import sys
 from time import monotonic
 
@@ -34,6 +35,8 @@ def command(args):
         if b is None or not b.database.exists():
             return 3, {"state":"not_visible"}
         status = _read(b, "status", "")
+        if load_binding(root, domain=origin, reading=True) != b:
+            raise StoreError("stale")
         return 0, dict(state="ok", origin=origin, schema=status["schema"], rules=RULES,
                        visible=status["visible"], semantics="not_retained", max_streams=128)
     def inspect(bundle):
@@ -55,6 +58,8 @@ def main():
         if state not in ("not_visible","busy","unsupported_version","corrupt","stale","limit_exceeded"):
             state = "unavailable"
         code, encoded = (3 if state == "not_visible" else 4), canonical({"state":state})
+    except (sqlite3.DatabaseError, OSError):
+        code, encoded = 4, canonical({"state":"unavailable"})
     except Exception:
         code, encoded = 5, canonical({"state":"evaluation_error"})
     print(encoded.decode("ascii"))

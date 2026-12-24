@@ -50,3 +50,34 @@ def test_stale_or_empty_receipt(tmp_path, monkeypatch):
                     (replace(check, observed="error"),), (check, replace(check, observed="fail"))):
         valid, gaps = accepted_checks(Observations(goal, m, invalid), item)
         assert not valid and gaps
+
+
+def test_no_retained_host_objects(tmp_path, monkeypatch):
+    import gc
+    import weakref
+    from newcode.evaluation.rules import evaluate
+    from newcode.evaluation.contracts import canonical
+    import newcode.evaluation.rules as rules
+
+    b, key = seed(tmp_path, monkeypatch)
+    raw = read_task(b.workspace, "cli", key)
+    def run(end):
+        goal = GoalContract("e"*32,1,(Criterion(1,1,"blind_review"),Criterion(2,1,"no_write","safety")))
+        manifest = seal(b,goal.assignment,[raw.streams[0].identity],1,3)
+        check = receipt(manifest,goal.criteria[0],1,"pass",checker="blind")
+        packet = Observations(goal, manifest, (check,))
+        ref = weakref.ref(packet)
+        bundle = assemble(raw, (packet,))
+        if end:
+            def interrupt(*args):
+                raise end("SECRET")
+            with monkeypatch.context() as context:
+                context.setattr(rules, "_check", interrupt)
+                with pytest.raises(end):
+                    evaluate(bundle)
+        else:
+            assert b"SECRET" not in canonical(evaluate(bundle))
+        return ref
+    refs = [run(end) for end in (None,RuntimeError,TimeoutError,PermissionError)]
+    gc.collect()
+    assert all(ref() is None for ref in refs)
