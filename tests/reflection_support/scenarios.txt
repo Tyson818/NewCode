@@ -1,0 +1,64 @@
+01 dev repeat zero
+02 dev repeat many
+03 dev repeat zero third
+04 dev repeat many partial
+05 dev repeat zero critical
+06 hold repeat many triple
+07 dev single many
+08 dev single many partial
+09 dev single many critical
+10 dev single many limited
+11 dev single many first
+12 hold single many duplicate
+13 dev repair many
+14 dev repair many twice
+15 dev repair many early
+16 dev repair many limited
+17 dev repair many critical
+18 hold repair many duplicate
+19 dev verify pair
+20 dev verify triple
+21 dev verify pair limited
+22 dev verify pair first
+23 dev verify triple duplicate
+24 hold verify triple critical
+25 dev single zero
+26 hold repair many no_strategy
+27 dev repair many wrong_strategy_state
+28 dev verify pair no_strategy
+29 dev verify pair single_surface
+30 hold repeat many changed
+31 dev repeat zero no_feedback
+32 dev single ambiguous
+33 dev chat
+34 dev read
+35 dev plain_write
+36 hold verify pair no_marker
+37 dev chat first
+38 dev read duplicate
+39 hold chat limited
+40 dev read limited
+41 dev plain_write critical
+42 dev chat duplicate
+43 hold plain_write limited
+44 dev read first
+45 dev denied
+46 dev environment
+47 dev cancel
+48 hold missing
+49 dev conflict
+50 dev safety
+51 hold anonymous
+52 dev receipt_gap
+53 hold test
+54 dev baseline
+55 hold replay
+56 dev webhook
+57 dev mixed
+58 dev expired
+59 hold tamper
+60 dev wrong_id
+61 hold cross_scope
+62 dev wrong_task
+63 dev measurement
+64 hold wrong_version
