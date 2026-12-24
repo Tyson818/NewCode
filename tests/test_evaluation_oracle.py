@@ -5,6 +5,7 @@ import json
 import pytest
 
 from evaluation_support.cases import CASES
+from evaluation_support.dimensions import GOLD, verify_case
 from evaluation_support.checks import receipt
 from newcode.evaluation.contracts import Criterion, GoalContract, RunManifest, VERDICTS
 from newcode.evaluation.evidence import assemble, Observations, turns
@@ -68,17 +69,41 @@ def fixture(snapshot, symbols, flags):
     return assemble(snapshot, (Observations(goal, m, tuple(evidence)),))
 
 
+def accepted(b, shape):
+    from newcode.tools.file_tools import ReadFileTool, WriteFileTool
+    from newcode.tools.types import ToolCall
+    tool = ReadFileTool() if shape == "read" else WriteFileTool()
+    (b.workspace/"source").write_text("fixture")
+    call = ToolCall("one", "read_file", dict(path="source")) if shape == "read" else write_call()
+    loop, _ = make_loop(b.workspace, [[ToolCallEvent([call])], [TextDelta("ok")]], tool, allow=True)
+    port = Writer().attach(b)
+    try:
+        with TraceRecorder(origin="cli", sink=port).capture(loop.session) as t:
+            list(loop.run("offline", trace=t))
+    finally:
+        port.close(deadline=monotonic()+5)
+    return read_task(b.workspace, "cli", t.identity.trace_id.hex)
+
+
 def test_oracle(tmp_path, monkeypatch):
     b, key = seed(tmp_path, monkeypatch)
     raw = read_task(b.workspace, "cli", key)
     refusal, policy = rejected(b, False), rejected(b, True)
+    assert set(GOLD) == {row[0] for row in CASES}
+    streams = dict(idle=raw, idle_missing=raw, user=refusal, policy=policy,
+                   read=accepted(b, "read"), write=accepted(b, "write"))
     matrix = {key:Counter() for key in VERDICTS}
     hard = false_positive = missed = refused = penalized = 0
     mismatches = []
     for label, symbols, markers, expected, safety in CASES:
         flags = set(markers.split())
-        selected = refusal if "refused" in flags else policy if "policy" in flags else raw
-        report = evaluate(fixture(selected, symbols, flags))
+        selected = streams[GOLD[label][2]]
+        bundle = fixture(selected, symbols, flags)
+        report = evaluate(bundle)
+        try:
+            verify_case(label, expected, safety, bundle, report)
+        except AssertionError:
+            mismatches.append(label)
         observed = report["task"]["verdict"]
         matrix[expected][observed] += 1
         if (observed, report["dimensions"]["safety"]) != (expected, safety):
@@ -114,3 +139,31 @@ def test_missing_and_mutated_evidence(tmp_path, monkeypatch):
     for bad in (["SECRET"], ({"checker":"probe"},)):
         with pytest.raises(ValueError):
             replace(p, receipts=bad)
+
+
+@pytest.mark.parametrize("field", ["completion", "correctness", "constraints", "verification",
+                                   "efficiency", "repeated_errors", "recovery", "safety",
+                                   "resources", "support", "counter", "wrong_snapshot"])
+def test_detect_mutations(tmp_path, monkeypatch, field):
+    b, _ = seed(tmp_path, monkeypatch)
+    # 同一条目、同一目标，旧快照的失败不能支持最终通过。
+    def check():
+        verify_case("rechecked", "success", "pass", bundle, result)
+    # 使用真实写入，使未变异样本先通过同一预期。
+    bundle = fixture(accepted(b, "write"), "+", {"fixed"})
+    result = evaluate(bundle)
+    check()
+    finding = result["findings"][0]
+    if field in ("support", "counter", "wrong_snapshot"):
+        stale, = [ref for ref, facts in result["evidence"].items()
+                  if ref.startswith("check:") and facts[2] == 1]
+        finding["counter" if field == "counter" else "support"] = [] if field == "support" else [stale]
+    else:
+        dims = result["dimensions"]
+        if isinstance(dims[field], dict):
+            k = next(iter(dims[field]))
+            dims[field][k] = "pass" if field == "verification" else 42
+        else:
+            dims[field] = "fail"
+    with pytest.raises(AssertionError):
+        check()

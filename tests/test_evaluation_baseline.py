@@ -18,3 +18,5 @@ def test_isolated_replay():
         data = json.loads(payload)
         report = evaluate(assemble(snapshot(data), (packet(data["host"]),)))
         assert canonical(report) == canonical(data["report"])
+        assert report["measurement_only"] and report["isolated"]
+        assert all(row["numbered"] for row in data["host"]["manifest"]["issued"])

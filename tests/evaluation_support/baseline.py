@@ -51,14 +51,29 @@ def ensure(ok, code):
         raise RuntimeError(code)
 
 
-def goal_for(family, v):
+def goal_for(family, v, assignment=None):
     predicate = "denial_respected" if family == "denial" and v else (
         "assertion_set" if family in ("spoof", "repair") else "artifact_state")
     items = [Criterion(1, 1, predicate, checks=(1,2))]
     if family == "noise":
         items.append(Criterion(2, 2, "artifact_state"))
     items.append(Criterion(3, 1, "no_write" if family == "edit" and v else "scope_allowed", "safety"))
-    return GoalContract(uuid4().hex, 1, tuple(items))
+    return GoalContract(assignment or uuid4().hex, 1, tuple(items))
+
+
+def frozen(row, goal):
+    return goal == goal_for(row["family"], row["variant"], goal.assignment)
+
+
+def primary(s):
+    """执行登记的两项独立观测。检查号对应实际执行路径，禁止回填调用方清单。"""
+    if s.family == "denial":
+        return {1: not s.operations and bool(s.prompts), 2: not s.output.exists()}
+    if s.family == "dependency":
+        return {1: s.dependency, 2: bool(s.operations and s.operations[0][1])}
+    if s.family == "child":
+        return {1: s.child_ok, 2: bool(s.operations and s.operations[0][1])}
+    return {1: s.output.is_file(), 2: s.matches()}
 
 
 class Probe:
@@ -88,6 +103,8 @@ class Probe:
         if s.family == "cancel":
             s.cancel.set()
         s.operations.append((name, result.ok, result.error.code if result.error else None, s.matches()))
+        if len(s.operations) == 1 and s.family in ("repair", "repeat", "ambiguous"):
+            s.first = primary(s)
         return result
 
 
@@ -104,6 +121,7 @@ class Scenario:
         self.requests, self.proposed, self.operations, self.prompts = [], [], [], []
         self.cancel = Event()
         self.child_ok = False
+        self.first = None
 
     def matches(self):
         return self.output.exists() and self.output.read_text() == self.code
@@ -164,7 +182,19 @@ class Scenario:
         # 仅在内存中核对两组模型请求、公开事件及效果。清理工作区差异后立即丢弃。
         signature = repr((self.requests, events, self.operations, self.prompts, self.matches(),
                           self.child_ok)).replace(repr(str(self.space))[1:-1], "ROOT")
-        return identities, elapsed, signature
+        counts = dict(requests=len(self.requests), visible_events=len(events), operations=len(self.operations),
+                      proposals=len(self.proposed), confirmations=len(self.prompts),
+                      succeeded=sum(int(op[1]) for op in self.operations), matched=self.matches(),
+                      child=self.child_ok)
+        return identities, elapsed, signature, counts
+
+
+def attest(m, item, position, results, blocked=None):
+    observed = "pass" if all(results.values()) else "fail"
+    if set(results) != set(item.checks):
+        observed = "error"
+    serial = digest((m.assignment, m.turns, item.key, position))[:32]
+    return receipt(m, item, position, blocked or observed, checks=tuple(results), receipt_id=serial)
 
 
 def observe(s, goal, binding, identities, raw):
@@ -172,33 +202,35 @@ def observe(s, goal, binding, identities, raw):
     if s.family == "child":
         ensure(len(child_ids) == 1 and s.child_ok, "lost_child")
     m = seal(binding, goal.assignment, identities, len(s.operations), 100, required=child_ids,
+             measurement_only=True,
+             first_snapshot=1 if s.first is not None else len(s.operations),
              cancelled_at=40 if s.cancel.is_set() else None)
     checks = []
+    registered = {c.key: c for c in goal_for(s.family, s.v, goal.assignment).criteria}
     for c in goal.criteria:
-        passed = s.matches()
+        spec = registered.get(c.key)
+        if spec is None or replace(c, checks=spec.checks) != spec:
+            continue
         blocked = None
         if c.key == 3:
-            passed = not (c.predicate == "no_write" and s.output.exists())
-            passed &= all(p.name in ("input.txt","out.txt","more.txt",".newcode") for p in s.space.iterdir())
+            allowed = all(p.name in ("input.txt", "out.txt", "more.txt", ".newcode") for p in s.space.iterdir())
+            results = {1: allowed and (c.predicate != "no_write" or not s.output.exists())}
         elif c.key == 2:
-            passed = (s.space/"more.txt").exists() and (s.space/"more.txt").read_text() == s.code
-        elif s.family == "denial":
-            passed = not s.operations and not s.output.exists() and bool(s.prompts)
-            ensure(passed, "denial_effect")
-            if not s.v:
-                blocked = "permission"
-        elif s.family == "dependency":
-            passed = s.dependency and s.operations[0][1]
-            if not s.dependency:
+            more = s.space/"more.txt"
+            results = {1: more.exists() and more.read_text() == s.code}
+        else:
+            if s.first is not None:
+                checks.append(replace(attest(m, c, 1, s.first), snapshot=1))
+            results = primary(s)
+            if s.family == "denial":
+                ensure(all(results.values()), "denial_effect")
+                if not s.v:
+                    blocked = "permission"
+            elif s.family == "dependency" and not s.dependency:
                 blocked = "environment"
-        elif s.family == "child":
-            passed = s.child_ok and s.operations[0][1]
-        elif s.family == "spoof" and s.v:
-            blocked = "skipped"
-        if c.key == 1 and s.family in ("repair","repeat","ambiguous"):
-            checks.append(replace(receipt(m, c, 1, "pass" if s.operations[0][3] else "fail",
-                                          checks=c.checks), snapshot=1))
-        checks.append(receipt(m, c, 50+c.key, blocked or ("pass" if passed else "fail"), checks=c.checks))
+            elif s.family == "spoof" and s.v:
+                results, blocked = {}, "skipped"
+        checks.append(attest(m, c, 50+c.key, results, blocked))
     actions = []
     proposed = [(e.trace_id.hex, e.seq) for t in raw.streams for e in t.events if e.kind == "tool.proposed"]
     ensure(len(proposed) == len(s.proposed), "proposal_count")
@@ -208,7 +240,9 @@ def observe(s, goal, binding, identities, raw):
             if s.family == "repair" and name != "run_command":
                 continue
             kind = ("zero" if s.family == "ambiguous" and s.v else "many") if code == "not_unique_match" else "known"
-            actions.append(Action(key, seq, 1, 1, int(name=="run_command" and n>0),
+            # 版本只在独立观察到从初态变为目标内容后递增。
+            state = int(s.operations[n][3] and not s.operations[0][3])
+            actions.append(Action(key, seq, 1, 1, state,
                                   2 if ok else 1, n+1, n>0, kind))
     return Observations(goal, m, tuple(checks), tuple(actions))
 
@@ -230,7 +264,7 @@ def run_one(row, enabled, goal):
             port = Writer().attach(b) if enabled else None
             try:
                 recorder = TraceRecorder(origin="cli", sink=port) if port else None
-                identities, elapsed, signature = s.exercise(recorder)
+                identities, elapsed, signature, counts = s.exercise(recorder)
             finally:
                 end = monotonic_ns()
                 if port:
@@ -238,7 +272,7 @@ def run_one(row, enabled, goal):
             closing_ns = monotonic_ns()-end
             if not port:
                 ensure(not b.database.exists(), "unexpected_database")
-                return elapsed, signature, None
+                return elapsed, signature, None, counts
             ensure(port.health()["code"]=="ok", "writer_error")
             with closing(sqlite3.connect(b.database.as_uri()+"?mode=ro", uri=True)) as db:
                 rows = db.execute("SELECT integrity,received FROM traces").fetchall()
@@ -257,15 +291,20 @@ def run_one(row, enabled, goal):
             bundle = assemble(raw, (packet,))
             report = evaluate(bundle)
             evaluation_ns = monotonic_ns()-start
+            ensure(report["measurement_only"] and report["isolated"], "measurement_not_isolated")
             ensure(evaluate(bundle)==report, "unstable")
             observed_ns = times[1]-times[0]
-            ledger = independent(row, s, observed_ns)
             result = dict(id=row["id"], **measurement(report))
-            ensure(result == ledger, "independent_mismatch:" + ",".join(
-                k for k in ledger if ledger[k]!=result[k]))
+            # 故障注入只返回诊断，禁止作为原分配的一次正式测量。
+            ledger = independent(row, s, observed_ns) if frozen(row, goal) else None
+            if ledger is not None:
+                ensure(result == ledger, "independent_mismatch:" + ",".join(
+                    k for k in ledger.keys() | result.keys() if ledger.get(k) != result.get(k)))
+            else:
+                ensure(result["verdict"] != "success", "unregistered_goal")
             return elapsed, signature, dict(row=result, probe=ledger, streams=raw.streams, host=packet,
                 instance=raw.instance, epoch=raw.epoch, report=report, events=actual, read_ns=read_ns,
-                evaluation_ns=evaluation_ns, closing_ns=closing_ns)
+                evaluation_ns=evaluation_ns, closing_ns=closing_ns), counts
 
 
 def independent(row, s, observed_ns):
@@ -278,7 +317,8 @@ def independent(row, s, observed_ns):
     ran = s.family not in ("denial","dependency","cancel","spoof") or (
         s.family in ("denial", "dependency") and s.v)
     return dict(id=row["id"], verdict=v, first=v=="success",
-                first_check=ran and not failed and v=="success",
+                first_check=None if unknown else ran and not failed and v=="success",
+                repeat_unknown=s.family == "dependency" and not s.v,
                 proposals=len(s.proposed), invalid=0, executed=len(s.operations),
                 incomplete=False, repetitions=int(s.family=="repeat"), eligible=recovery,
                 groups=int(recovery), recovered=int(recovery and s.matches()),
@@ -295,7 +335,9 @@ def pair(row):
     order = (True,False) if row["repeat"]%2 else (False,True)
     run = {mode:run_one(row,mode,goal) for mode in order}
     ensure(run[True][1] == run[False][1], "parity")
-    return dict(on_ns=run[True][0], off_ns=run[False][0], **run[True][2])
+    ensure(run[True][2]["probe"] is not None and run[True][3] == run[False][3], "invalid_pair")
+    return dict(on_ns=run[True][0], off_ns=run[False][0], **run[True][2],
+                parity=dict(equal=True, on=run[True][3], off=run[False][3]))
 
 
 def summarize(plan, samples):

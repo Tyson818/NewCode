@@ -13,15 +13,16 @@ def test_retries_require_feedback_and_recheck():
     for n, (state, feedback, subtype) in enumerate([(1,False,"zero"), (1,True,"zero"),
             (1,False,"zero"), (1,True,"many"), (2,True,"many"), (2,True,"backoff"), (3,True,"changed")], 1):
         calls.append(dict(trace=t, refs=[f"{t}:{n}:{a}"], tool="replace_in_file", revision=1, denied=None,
-                          invalid=False, code="not_unique_match" if n < 7 else "none", state="returned", ok=n==7))
+                          invalid=False, executed=True, code="not_unique_match" if n < 7 else "none", state="returned", ok=n==7))
         actions.append(Action(t,n,1,1,state,1,n,feedback,subtype))
     check = CheckReceipt(a,a,1,1,1,3,9,"pass")
     for checks in ((), (check,)):
         host = Observations(goal, manifest, checks, tuple(actions))
-        group, = analyze(SimpleNamespace(observations=(host,), streams=()), calls)["groups"]
-        assert group["repeats"] == 1
-        assert group["recovered"] == bool(checks)
-        assert [x["kind"] for x in group["attempts"]][2:4] == ["repeat_unknown", "adjusted"]
+        zero, many = analyze(SimpleNamespace(observations=(host,), streams=()), calls)["groups"]
+        assert zero["repeats"] == 1 and not zero["recovered"] and zero["uncertain"]
+        assert [x["kind"] for x in zero["attempts"]] == ["first", "ineffective_repeat", "repeat_unknown"]
+        assert [x["kind"] for x in many["attempts"]] == ["first", "adjusted", "backoff", "adjusted"]
+        assert many["recovered"] == bool(checks) and not many["repeats"]
 
 
 def test_recurrence_and_unrelated_success():
@@ -31,8 +32,8 @@ def test_recurrence_and_unrelated_success():
     actions, calls = [], []
     for n, target, ok in [(1,1,False),(2,2,True),(3,1,True),(5,1,False)]:
         actions.append(Action(t,n,target,target,n,n,n,True))
-        calls.append(dict(trace=t,refs=[f"{t}:{n}:{a}"], tool="read_file", revision=1, iteration=n,
-                          denied=None, invalid=False, code="none" if ok else "file_not_found",
+        calls.append(dict(trace=t,refs=[f"{t}:{n}:{a}"], tool="write_file", revision=1, iteration=n,
+                          denied=None, executed=True, invalid=False, origin="model", code="none" if ok else "invalid_arguments",
                           state="returned", ok=ok))
     for position in (2,4,6):
         check = CheckReceipt(a,a,1,1,1,3,position,"pass")
@@ -41,3 +42,7 @@ def test_recurrence_and_unrelated_success():
         assert len(groups) == (2 if position==4 else 1)
         assert groups[0]["recovered"] == (position==4)
         assert not groups[-1]["recovered"]
+        # 保留原来的读失败再读成功轨迹。只有只读调用时，不应签发纠正证据。
+        reads = [dict(c, tool="read_file", code="none" if c["ok"] else "file_not_found") for c in calls]
+        group, = analyze(SimpleNamespace(observations=(host,), streams=()), reads)["groups"]
+        assert not group["recovered"]

@@ -7,7 +7,7 @@ from uuid import UUID
 from zipfile import ZipFile
 
 from newcode.evaluation.contracts import (Action, CheckReceipt, Criterion, GoalContract,
-                                          RunManifest, canonical, digest)
+                                          RunManifest, ReceiptSeal, canonical, digest)
 from newcode.evaluation.evidence import Observations, assemble
 from newcode.evaluation.rules import evaluate
 from newcode.trace.reader import TaskSnapshot, TraceSlice
@@ -38,9 +38,19 @@ def packet(host):
     g = host["goal"]
     goal = GoalContract(**dict(g, criteria=tuple(Criterion(**dict(c, checks=tuple(c["checks"])))
                                                  for c in g["criteria"])))
-    seal = RunManifest(**dict(m, turns=tuple(map(tuple,m["turns"])), required=tuple(m["required"])))
+    # 旧合成包仅有条目重数。只允许在已核对整包摘要的测试通道内重建诊断输入。
+    issued = m.get("issued", ())
+    if issued and type(issued[0]) is int:
+        from collections import Counter
+        if Counter(issued) != Counter(r["key"] for r in host["receipts"]):
+            raise ValueError("incomplete_legacy_archive")
+        issued = ()
+    seal = RunManifest(**dict(m, turns=tuple(map(tuple,m["turns"])), required=tuple(m["required"]),
+                              issued=tuple(ReceiptSeal(**row) for row in issued)))
     checks = tuple(CheckReceipt(**dict(r, checks=tuple(r["checks"]))) for r in host["receipts"])
-    return Observations(goal, seal, checks, tuple(Action(**a) for a in host["actions"]))
+    actions = tuple(Action(**dict(a, checks=tuple(a["checks"]) if a.get("checks") is not None else None))
+                    for a in host["actions"])
+    return Observations(goal, seal, checks, actions)
 
 
 def check(path, expected):

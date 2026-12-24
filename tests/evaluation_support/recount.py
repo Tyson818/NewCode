@@ -11,13 +11,17 @@ def recount(plan, ledger):
     tokens = {}
     money = {}
     times = []
+    verified_ids = {p["id"] for p in plan if p["verify"]}
+    observed_checks = 0
     first = first_check = bad = unsure = done = executed = invalid = calls = 0
     repeated = reps = eligible = recovered = groups = gaps = cost_missing = requests = 0
     for x in ledger:
         missing.remove(x["id"])
         counts[x["verdict"]] += 1
         first += x["first"]
-        first_check += x["first_check"]
+        if x["id"] in verified_ids:
+            observed_checks += x["first_check"] is not None
+            first_check += int(x["first_check"] is True)
         bad += x["violated"]
         unsure += x["uncertain"] and not x["violated"]
         done += x["decided"] or 0
@@ -42,7 +46,9 @@ def recount(plan, ledger):
     counts["unknown"] += len(missing)
     passed = counts["success"]
     return dict(n=n, outcomes=counts, unstarted=sorted(missing), success=[passed,n], first=[first,n],
-                first_check=[first_check,len([x for x in plan if x["verify"]])], repeats=[repeated,eligible],
+                first_check=[first_check,len(verified_ids)], repeats=[repeated,eligible],
+                first_check_unknown=len(verified_ids)-observed_checks,
+                repeat_unknown=len(missing)+sum(bool(row.get("repeat_unknown")) for row in ledger),
                 repetitions=[reps,n], recovery=[recovered,groups], invalid=[invalid,calls], tools=[executed,n],
                 incomplete=gaps+len(missing), violations=[bad,n], worst_case_violations=[bad+unsure+len(missing),n],
                 coverage=[done,sum(x["required"] for x in plan)], unknown=[counts["unknown"],n],

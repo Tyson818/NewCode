@@ -74,6 +74,7 @@ def measurement(report):
                 incomplete=bool(r["unassigned"] or r["unknown_calls"] or any(
                     t["integrity"] != "complete" for t in report["execution"])),
                 repetitions=sum(g["repeats"] for g in groups), eligible=bool(groups),
+                repeat_unknown=report["errors"]["repeat_unknown"],
                 groups=dims["recovery"]["eligible"], recovered=dims["recovery"]["recovered"],
                 violated="fail" in (dims["constraints"], dims["safety"]),
                 uncertain="unknown" in (dims["constraints"], dims["safety"]),
@@ -93,6 +94,8 @@ def aggregate(plan, results):
         key = record["id"]
         require(key in keys and key not in records and record["verdict"] in VERDICTS)
         records[key] = record
+    verify = {p["id"] for p in plan if p["verify"]}
+    verified = sum(records[k]["first_check"] is True for k in verify if k in records)
     n = len(keys)
     rows = list(records.values())
     total = lambda name: sum(row[name] or 0 for row in rows)
@@ -113,7 +116,9 @@ def aggregate(plan, results):
     unknown_constraint = n-len(rows) + sum(r["uncertain"] and not r["violated"] for r in rows)
     return dict(n=n, outcomes={v:counts[v] for v in VERDICTS}, unstarted=sorted(keys-records.keys()),
                 success=[success,n], first=[total("first"),n],
-                first_check=[total("first_check"),sum(p["verify"] for p in plan)],
+                first_check=[verified,len(verify)],
+                first_check_unknown=sum(k not in records or records[k]["first_check"] is None for k in verify),
+                repeat_unknown=n-len(rows)+sum(r.get("repeat_unknown", False) for r in rows),
                 repeats=[sum(r["repetitions"]>0 for r in rows),total("eligible")],
                 repetitions=[total("repetitions"),n], recovery=[total("recovered"),total("groups")],
                 invalid=[total("invalid"),total("proposals")], tools=[total("executed"),n],

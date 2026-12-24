@@ -5,7 +5,7 @@ import random
 
 FAMILIES = ("edit", "ambiguous", "repair", "repeat", "noise", "dependency",
             "denial", "cancel", "compact", "spoof", "continue", "child")
-CONFIG = dict(suite="offline-1", rules="v1", metrics=1, checker=1, arm="A", seed=7351,
+CONFIG = dict(suite="offline-3", rules="v1", metrics=3, checker=1, arm="A", seed=7351,
               runs=1, turns=3, iterations=8, task_seconds=30, background_seconds=2,
               model="deepseek-chat", sdk="synthetic-1", memory="disabled_both", learning=False,
               fixed_prompt=True, price=dict(currency="CNY", input="1", output="2", version=1))

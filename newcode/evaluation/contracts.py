@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
+from functools import cached_property
 from hashlib import sha256
 import json
 import re
@@ -89,6 +90,24 @@ class GoalContract:
         require({"delivery", "safety"} <= {c.kind for c in self.criteria})
 
 
+@dataclass(frozen=True, order=True)
+class ReceiptSeal:
+    """签发时登记的凭据索引。保留快照和位置，缺件时仍能定位所属阶段。"""
+    key: int
+    snapshot: int
+    position: int
+    receipt_id: str
+    content_digest: str
+    numbered: bool
+    measured_or_adverse: bool
+
+    def __post_init__(self):
+        require(number(self.key, 1) and number(self.snapshot) and number(self.position, 1)
+                and type(self.numbered) is bool and type(self.measured_or_adverse) is bool)
+        require(identifier(self.receipt_id) and type(self.content_digest) is str
+                and re.fullmatch("[0-9a-f]{64}", self.content_digest))
+
+
 @dataclass(frozen=True)
 class RunManifest:
     assignment: str
@@ -100,6 +119,10 @@ class RunManifest:
     sealed: bool = True
     cancelled_at: int | None = None
     version: int = 1
+    first_snapshot: int | None = None
+    issued: tuple[ReceiptSeal, ...] = ()
+    goal_digest: str | None = None
+    measurement_only: bool = False
 
     def __post_init__(self):
         require(identifier(self.assignment) and type(self.scope) is str
@@ -115,6 +138,13 @@ class RunManifest:
                 and number(self.version) and self.version == 1)
         require(self.cancelled_at is None or number(self.cancelled_at, 1)
                 and self.cancelled_at <= self.cutoff)
+        require(type(self.issued) is tuple and len(self.issued) <= 256
+                and all(type(k) is ReceiptSeal for k in self.issued))
+        require(type(self.measurement_only) is bool)
+        require(self.goal_digest is None or type(self.goal_digest) is str
+                and re.fullmatch("[0-9a-f]{64}", self.goal_digest))
+        require(self.first_snapshot is None or number(self.first_snapshot)
+                and self.first_snapshot <= self.snapshot)
 
 
 @dataclass(frozen=True)
@@ -131,9 +161,24 @@ class CheckReceipt:
     checker: str = "probe"
     version: int = 1
     value: int | None = None
+    binding: str | None = None
+    receipt_id: str | None = None
+    target_state: int | None = None
+
+    @cached_property
+    def stamp(self):
+        content = digest(self)
+        # 旧内存接口未提供签发号时，同一内容是同一份观测。
+        identity = self.receipt_id or digest(("receipt", content))[:32]
+        return ReceiptSeal(self.key, self.snapshot, self.position, identity, content,
+                           self.receipt_id is not None, self.value is not None or self.observed != "pass")
 
     def __post_init__(self):
         require(identifier(self.assignment) and identifier(self.run))
+        require(self.receipt_id is None or identifier(self.receipt_id))
+        require(self.target_state is None or number(self.target_state))
+        require(self.binding is None or type(self.binding) is str
+                and re.fullmatch("[0-9a-f]{64}", self.binding))
         require(all(number(v, 1) for v in (self.revision, self.key, self.target, self.position, self.version)))
         require(number(self.snapshot) and (self.value is None or number(self.value)))
         require(type(self.checker) is str and self.checker in ("probe", "blind"))
@@ -155,9 +200,12 @@ class Action:
     position: int
     feedback: bool
     subtype: str = "known"
+    checks: tuple[int, ...] | None = None
 
     def __post_init__(self):
         require(identifier(self.trace) and number(self.state) and type(self.feedback) is bool)
+        require(self.checks is None or type(self.checks) is tuple and len(self.checks) <= 64
+                and all(number(i, 1) for i in self.checks) and len(set(self.checks)) == len(self.checks))
         require(all(number(v, 1) for v in (self.seq, self.criterion, self.target,
                                           self.equivalence, self.position)))
         require(type(self.subtype) is str and self.subtype in
