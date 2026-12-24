@@ -117,3 +117,26 @@ class Decision:
     triggers: tuple[str, ...] = ()
     group: int | None = None
     review_hint: str | None = None
+
+
+@dataclass(frozen=True)
+class RankingRequest:
+    """仅供离线协议校验。没有模型客户端、工具或调用能力。"""
+    hypotheses: tuple[int, ...]
+    references: tuple[int, ...]
+    counter: tuple[int, ...]
+
+    def __post_init__(self):
+        for group in (self.hypotheses, self.references, self.counter):
+            require(type(group) is tuple and len(group) <= 64
+                    and all(number(i, 1) and i <= 64 for i in group)
+                    and len(group) == len(set(group)))
+        require(self.hypotheses and self.references and set(self.counter) <= set(self.references))
+
+    def accepts(self, reply):
+        if type(reply) is not dict or set(reply) != {"choice", "refs"}:
+            return False
+        choice, refs = reply["choice"], reply["refs"]
+        return (number(choice, 1) and choice in self.hypotheses and type(refs) is tuple
+                and 0 < len(refs) <= 64 and all(number(i, 1) for i in refs)
+                and len(set(refs)) == len(refs) and set(self.counter) <= set(refs) <= set(self.references))

@@ -88,6 +88,7 @@ class Verified:
     material: Material
     bundle: Bundle
     report: dict
+    identity: tuple[str, int]
 
 
 def _gap(bundle, report):
@@ -170,7 +171,7 @@ def _review(b, material):
     reason = _gap(bundle, report)
     if reason:
         return Decision("diagnostic", reason, report["task"]["verdict"], tuple(report["missing"]))
-    return Verified(material, bundle, report)
+    return Verified(material, bundle, report, (snap.instance, snap.epoch))
 
 
 def inspect(access, material):

@@ -4,6 +4,7 @@ import json
 from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
+from newcode.agent import AgentLoopConfig
 
 from newcode.evaluation.contracts import (Action, CheckReceipt, Criterion, GoalContract,
                                           RunManifest, canonical, digest)
@@ -82,7 +83,8 @@ def execute(b, case):
         steps.append(("read_file", dict(path=path.name)))
     batches = [[ToolCallEvent([ToolCall(str(i), name, args)])] for i, (name, args) in enumerate(steps)]
     loop, confirmations = make_loop(b.workspace, batches + [[TextDelta("done")]], probe, edit,
-                                    WriteFileTool(), ReadFileTool(), allow=kind != "denied")
+                                    WriteFileTool(), ReadFileTool(), allow=kind != "denied",
+                                    config=AgentLoopConfig(tool_error_threshold=4))
     loop.session.session_id = uuid4().hex
     writer = Writer().attach(b)
     recorder = TraceRecorder(origin="cli", sink=writer)
