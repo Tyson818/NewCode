@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
+import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,3 +64,32 @@ def test_directory_without_safe_skill_md_is_isolated(tmp_path: Path):
 
     assert catalog.skills == ()
     assert catalog.diagnostics == ()
+
+
+def test_refresh_uses_current_bytes_for_metadata_and_digest(tmp_path):
+    workspace = tmp_path / "workspace"
+    path = workspace / ".newcode" / "skills" / "package" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    discovery = SkillDiscovery(tmp_path / "builtin")
+    for name, newline in (("first", "\r\n"), ("other", "\n")):
+        raw = _entry(name).replace("\n", newline).encode()
+        path.write_bytes(raw)
+        item, = discovery.discover(workspace, user_home=tmp_path / "home").skills
+        assert item.digest == hashlib.sha256(raw).hexdigest()
+        assert item.frontmatter.name == name
+
+
+def test_resource_link_mode_is_rejected_without_following(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    package = workspace / ".newcode" / "skills" / "package"
+    _write(package / "SKILL.md", _entry())
+    resource = package / "link"
+    _write(resource, "fixture")
+    original = Path.lstat
+
+    def lstat(path):
+        return SimpleNamespace(st_mode=stat.S_IFLNK) if path == resource else original(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    result = SkillDiscovery(tmp_path / "builtin").discover(workspace, user_home=tmp_path / "home")
+    assert not result.skills and [d.code for d in result.diagnostics] == ["skill_resource_unsafe"]

@@ -85,7 +85,9 @@ class Writer:
             self.outstanding += 1
             port.pending += 1
             port.peak = max(port.peak, port.pending)
-            self.cv.notify()
+            # 只有首条和达到批次上限时才需要唤醒。关闭仍单独广播。
+            if len(self.queue) in (1, 64):
+                self.cv.notify()
             return True
 
     def release(self, port, *, deadline=None):

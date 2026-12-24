@@ -1,35 +1,26 @@
 """SDK 只读观察。每次实际 create 拥有独立的累计快照。"""
 from __future__ import annotations
 
-from contextlib import contextmanager
 from contextvars import ContextVar
 from decimal import Decimal, localcontext
 from uuid import uuid4
 
-from .recorder import emit, observe
+from .recorder import ObserverScope, emit, observe
 from .privacy import category
 
 MODELS = {"deepseek-chat", "deepseek-reasoner", "deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"}
 PURPOSES = {"main", "search", "compact_auto", "compact_manual", "auto_memory", "team", "skill", "subagent"}
 TOKENS = ("input", "output", "total", "hit", "miss", "reasoning")
 _active = ContextVar("trace_request", default=None)
+_requests = ObserverScope()
 
 
-@contextmanager
 def active(turn, purpose="main", ref=None):
-    # 只在同步调用或一次 next 内可见，退出时撤销复制上下文的访问。
-    slot = [turn, purpose, ref] if turn is not None else []
-    token = _active.set(slot)
-    try:
-        yield
-    finally:
-        slot.clear()
-        _active.reset(token)
+    return _requests.bind(_active, turn, (turn, purpose, ref) if turn is not None else None)
 
 
 def current():
-    slot = _active.get()
-    return tuple(slot) if slot else (None, None, None)
+    return _requests.read(_active) or (None, None, None)
 
 
 def _get(obj, name):
@@ -75,12 +66,20 @@ class Accumulator:
 
     def result(self):
         v = {k: n for k, n in self.values.items() if k not in self.conflicts}
-        for a, b, total in (("input", "output", "total"), ("hit", "miss", "input")):
-            if total in v and (v.get(a, 0) + v.get(b, 0) > v[total]
-                               or (a in v and b in v and v[a]+v[b] != v[total])):
-                self.conflicts.update((a, b, total))
-        if "output" in v and v.get("reasoning", 0) > v["output"]:
+        # 仅在校验时使用下界。缓存分项齐全可确定输入，推理量只能给出输出下界。
+        cache = v.get("hit", 0) + v.get("miss", 0)
+        split = "hit" in v and "miss" in v
+        prompt = v.get("input", cache)
+        completion = v.get("output", v.get("reasoning", 0))
+        if cache > prompt or (split and cache != prompt):
+            self.conflicts.update(("input", "hit", "miss"))
+        if v.get("reasoning", 0) > completion:
             self.conflicts.add("reasoning")
+        if "total" in v:
+            minimum = prompt + completion
+            exact = ("input" in v or split) and "output" in v
+            if minimum > v["total"] or (exact and minimum != v["total"]):
+                self.conflicts.update(("input", "output", "total"))
         for name in self.conflicts:
             v.pop(name, None)
         quality = ("conflict" if self.conflicts else "actual" if {"input","output","total"} <= v.keys()

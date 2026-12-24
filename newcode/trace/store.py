@@ -98,7 +98,7 @@ def _identity(item):
 def _row(item):
     e = item.event
     return (item.identity.scope_id.hex, e.trace_id.hex, e.seq, e.event_id.hex, e.kind, e.monotonic_ns,
-            e.utc_ns, e.event_version, e.policy_version, json.dumps(dict(e.fields), sort_keys=True),
+            e.utc_ns, e.event_version, e.policy_version, item.payload,
             item.capture, json.dumps(sorted(v.hex for v in item.required)) if item.required else "[]")
 
 
@@ -144,6 +144,15 @@ def _damage_owners(db, conflicts):
 def _append(db, key, group, retention):
     counts = WriteCounts()
     conflicts = []
+    # 同流通常共享不可变 Identity。外部独立构造的信封仍逐一比较全部身份字段。
+    first = group[0]
+    first_identity = _identity(first)
+
+    def identity_of(item):
+        if item.identity is first.identity and item.opened_ns == first.opened_ns:
+            return first_identity
+        return _identity(item)
+
     original = db.execute("SELECT * FROM traces WHERE scope_id=? AND trace_id=?", key).fetchone()
     if original is not None:
         # 只有已保存的开流时间和期限能决定整条流是否过期。
@@ -164,7 +173,7 @@ def _append(db, key, group, retention):
                 candidates.append(item)
         if not candidates:
             return counts, conflicts
-        identities = {_identity(item) for item in candidates}
+        identities = {identity_of(item) for item in candidates}
         if len(identities) != 1:
             return counts, candidates
         identity = identities.pop()
@@ -180,7 +189,7 @@ def _append(db, key, group, retention):
 
     # 常规批次由唯一约束直接判重，避免每个事件一次查询和 Python/SQLite 往返。
     # 默认 ABORT 只撤销本条多值 INSERT，冲突时仍走逐项归属与幂等检查。
-    if (1 < len(group) <= 64 and all(not item.required and _identity(item) == identity
+    if (1 < len(group) <= 64 and all(not item.required and identity_of(item) == identity
                                       for item in group)):
         values = ",".join(["(?,?,?,?,?,?,?,?,?,?,?,?)"] * len(group))
         params = tuple(value for item in group for value in _row(item))
@@ -190,11 +199,12 @@ def _append(db, key, group, retention):
             pass
         else:
             counts.inserted += len(group)
-            _project(db, key)
+            # 新建流的多值插入已整条成功，当前事务内只有这些行。旧流仍从库中重建。
+            _project(db, key, group if original is None else None)
             return counts, conflicts
 
     for item in group:
-        if identity != _identity(item):
+        if identity != identity_of(item):
             conflicts.append(item)
             continue
         row = _row(item)
@@ -214,21 +224,30 @@ def _append(db, key, group, retention):
     return counts, conflicts
 
 
-def _project(db, key):
+def _project(db, key, inserted=None):
     where = " WHERE scope_id=? AND trace_id=?"
     count = db.execute("SELECT count(*) FROM events" + where, key).fetchone()[0]
-    seals = db.execute("SELECT seq,payload,capture FROM events" + where +
-                       " AND kind='trace.seal' ORDER BY seq LIMIT 2", key).fetchall()
+    if inserted is not None and count != len(inserted):
+        inserted = None
+    if inserted is None:
+        seals = db.execute("SELECT seq,payload,capture FROM events" + where +
+                           " AND kind='trace.seal' ORDER BY seq LIMIT 2", key).fetchall()
+    else:
+        seals = [(i.event.seq, i.payload, i.capture) for i in inserted if i.event.kind == "trace.seal"]
+        seals.sort(key=lambda row: row[0])
     status = "open"
     expected = lost = missing = capture = outcome = None
     if seals:
         seq, payload, capture = seals[0]
         seal = json.loads(payload)
         expected, lost = seal["expected"], seal["lost"]
-        rows = db.execute("SELECT * FROM events" + where + " ORDER BY seq", key).fetchall()
-        missing = expected - sum(r[2] <= expected for r in rows)
-        events = [TraceEvent(UUID(hex=r[3]), UUID(hex=r[1]), r[2], r[4], r[5], r[6],
-                             validate(r[4], json.loads(r[9]))) for r in rows]
+        if inserted is None:
+            rows = db.execute("SELECT * FROM events" + where + " ORDER BY seq", key)
+            events = [TraceEvent(UUID(hex=r[3]), UUID(hex=r[1]), r[2], r[4], r[5], r[6],
+                                 validate(r[4], json.loads(r[9]))) for r in rows]
+        else:
+            events = sorted((item.event for item in inserted), key=lambda e: e.seq)
+        missing = expected - sum(e.seq <= expected for e in events)
         terminals = [e.fields["reason"] for e in events if e.kind == "agent.terminal"]
         if len(terminals) == 1:
             outcome = terminals[0]

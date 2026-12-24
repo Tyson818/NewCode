@@ -1,4 +1,4 @@
-"""离线基准。项目根运行 python tests/test_trace_performance.py，pytest 只验证统计口径。"""
+"""离线基准。传入 --archive 新目录可保留各轮计时、事件延迟及环境。"""
 from contextlib import closing
 import hashlib
 from io import BytesIO
@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import sqlite3
 from statistics import median
 import subprocess
@@ -95,7 +96,8 @@ def replay(space, case, recorder):
     elapsed = (time.monotonic_ns()-start)/1e6
     assert events[-1].content == "done" and len(calls) == (0 if case=="direct" else 2)
     assert len(requests) == {"direct":1,"serial":3,"parallel":2}[case]
-    normalized = repr((requests, events, loop.session.messages, sorted(calls))).replace(str(space), "ROOT")
+    # Windows 的 repr 对反斜杠做转义，独立临时根也应得到可比较的业务摘要。
+    normalized = repr((requests, events, loop.session.messages, sorted(calls))).replace(repr(str(space))[1:-1], "ROOT")
     return elapsed, hashlib.sha256(normalized.encode()).hexdigest()
 
 
@@ -133,7 +135,7 @@ class Visibility:
                 time.sleep(0.005)
 
 
-def measure(mode, count):
+def measure(mode, count, *, raw=None):
     space = Path.cwd()
     rec = None
     if mode == "on":
@@ -146,15 +148,20 @@ def measure(mode, count):
     result = {}
     for case in CASES:
         samples, delays, fingerprints = [], [], set()
+        warm_ms, warm_delays = [], []
         for i in range(-20, count):
             elapsed, signature = replay(space,case,rec)
             if i >= 0:
                 fingerprints.add(signature)
                 samples.append(elapsed)
+            else:
+                warm_ms.append(elapsed)
             if rec:
                 report = rec.history[-1]
-                observer.check(report, (i+1)%8==0 or i==count-1, delays if i>=0 else [])
+                observer.check(report, (i+1)%8==0 or i==count-1, delays if i>=0 else warm_delays)
         assert len(fingerprints)==1, (case,len(fingerprints))
+        if raw is not None:
+            raw[case] = dict(warm_ms=warm_ms, ms=samples, warm_delays=warm_delays, delays=delays)
         result[case] = dict(ms=percentiles(samples),signature=fingerprints.pop(), n=count,
                             delay=percentiles(delays) if delays else None,events=len(delays))
     if rec:
@@ -173,7 +180,15 @@ def measure(mode, count):
     return result
 
 
-def benchmark(count=200):
+def benchmark(count=200, *, archive_dir=None):
+    if archive_dir is not None:
+        archive_dir = Path(archive_dir).resolve()
+        archive_dir.mkdir(parents=True, exist_ok=False)
+        environment = dict(python=sys.version, platform=platform.platform(), cpu=os.cpu_count(),
+                           sqlite=sqlite3.sqlite_version, clock=vars(time.get_clock_info("monotonic")),
+                           hash_seed=0, base="0b4bc5a", warmup=20, count=count, cases=CASES,
+                           script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+        (archive_dir/"environment.json").write_text(json.dumps(environment), encoding="utf-8")
     with TemporaryDirectory() as tmp:
         base = Path(tmp)/"base"
         raw = subprocess.check_output(["git","-c","safe.directory="+ROOT.as_posix(),
@@ -190,8 +205,10 @@ def benchmark(count=200):
                 env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), PYTHONHASHSEED="0",
                            PYTHONPATH=str(base if mode=="base" else ROOT), PYTHONDONTWRITEBYTECODE="1")
                 env.pop("DEEPSEEK_API_KEY", None)
-                data = subprocess.check_output([sys.executable,"-B",str(Path(__file__).resolve()),
-                                                mode,str(count)],cwd=space,env=env)
+                args = [sys.executable, "-B", str(Path(__file__).resolve()), mode, str(count)]
+                if archive_dir is not None:
+                    args.append(str(archive_dir / f"{group+1}-{mode}.json"))
+                data = subprocess.check_output(args, cwd=space, env=env)
                 report = json.loads(data)
                 runs[mode].append(report)
                 print(group,mode,json.dumps(report),flush=True)
@@ -204,8 +221,15 @@ def benchmark(count=200):
 
 
 if __name__=="__main__":
-    if len(sys.argv)==3 and sys.argv[1] in MODES:
-        print(json.dumps(measure(sys.argv[1],int(sys.argv[2]))))
+    if len(sys.argv) in (3, 4) and sys.argv[1] in MODES:
+        raw = {} if len(sys.argv) == 4 else None
+        report = measure(sys.argv[1], int(sys.argv[2]), raw=raw)
+        if raw is not None:
+            with open(sys.argv[3], "x", encoding="utf-8") as out:
+                json.dump(dict(report=report, raw=raw), out)
+        print(json.dumps(report))
+    elif len(sys.argv)==3 and sys.argv[1]=="--archive":
+        benchmark(archive_dir=sys.argv[2])
     else:
         benchmark()
 

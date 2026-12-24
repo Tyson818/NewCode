@@ -23,7 +23,10 @@ def _stamp(path):
 
 
 def workspace_key(workspace: Path) -> str:
-    root = canonical_directory(workspace)
+    return _workspace_key(canonical_directory(workspace))
+
+
+def _workspace_key(root: Path) -> str:
     principal = current_user_sid() if os.name == "nt" else os.geteuid()
     parts = [os.name, principal, _stamp(root)]
     marker = root / ".git"
@@ -130,7 +133,8 @@ def load_binding(workspace: Path, *, domain="cli", reading=False) -> Binding | N
         return None
     workspace = canonical_directory(workspace)
     reject_links(policy)
-    if root.resolve(strict=True).is_relative_to(workspace) or workspace.is_relative_to(root.resolve()):
+    resolved = root.resolve(strict=True)
+    if resolved.is_relative_to(workspace) or workspace.is_relative_to(resolved):
         raise ValueError("unsafe_scope")
     for path in (root.parent, root, policy):
         verify_private(path)
@@ -144,7 +148,8 @@ def load_binding(workspace: Path, *, domain="cli", reading=False) -> Binding | N
             or type(config["version"]) is not int or config["version"] != 1
             or type(config["trace_enabled"]) is not bool or (not reading and not config["trace_enabled"]) or type(config["bindings"]) is not list):
         return None
-    key = workspace_key(workspace)
+    # 本次读取已逐段检查原路径。只复用本次解析结果，不跨批缓存授权。
+    key = _workspace_key(workspace)
     seen, instances = set(), set()
     match = None
     for entry in config["bindings"]:

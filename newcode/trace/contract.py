@@ -13,7 +13,7 @@ NORMAL = frozenset({"iteration.begin", "context.begin", "context.end", "artifact
                     "history.compacted", "tool.queued", "worker.enter", "checkpoint"})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Envelope:
     instance: UUID
     epoch: int
@@ -32,11 +32,37 @@ def choice(value, allowed):
     return type(value) is str and value in allowed
 
 
-def freeze(item: Envelope, binding) -> Envelope:
+@dataclass(frozen=True, slots=True, init=False)
+class _FrozenEnvelope(Envelope):
+    """只能由原始信封按白名单构造，队列与写端复用同一份有界编码。"""
+    payload: str
+
+    def __init__(self, item):
+        e = item.event
+        fields = _checked_fields(item)
+        payload = json.dumps(dict(fields), sort_keys=True)
+        if len(payload) > 1024:
+            raise ValueError("oversize")
+        event = TraceEvent(e.event_id, e.trace_id, e.seq, e.kind, e.monotonic_ns, e.utc_ns,
+                           fields, e.event_version, e.policy_version)
+        Envelope.__init__(self, item.instance, item.epoch, item.identity, item.opened_ns,
+                          event, item.capture, item.required)
+        object.__setattr__(self, "payload", payload)
+
+
+def freeze(item: Envelope, binding) -> _FrozenEnvelope:
+    if (item.instance != binding.instance or item.epoch != binding.epoch
+            or item.identity.origin != binding.domain or binding.reading):
+        raise ValueError("invalid_binding")
+    if type(item) is _FrozenEnvelope:
+        return item
+    return _FrozenEnvelope(item)
+
+
+def _checked_fields(item):
     i, e = item.identity, item.event
     if (type(item) is not Envelope or type(i) is not Identity or type(e) is not TraceEvent
-            or not number(item.epoch, 1) or item.epoch != binding.epoch
-            or item.instance != binding.instance or not choice(i.origin, (binding.domain,)) or binding.reading
+            or not number(item.epoch, 1) or type(i.origin) is not str
             or not number(i.generation, 1) or not number(i.goal_rev, 1)
             or not choice(i.boundary, ("new", "unlinked", "continue", "retry", "amend"))
             or not choice(i.semantics, ("not_retained",))
@@ -64,9 +90,4 @@ def freeze(item: Envelope, binding) -> Envelope:
             raise ValueError("invalid_seal")
     elif item.capture is not None or item.required:
         raise ValueError("invalid_contract")
-    # 固定信封中最多 25 个 UUID、受限枚举及整数，给字段单独保留 1 KiB。
-    if len(json.dumps(dict(fields))) > 1024:
-        raise ValueError("oversize")
-    frozen = TraceEvent(e.event_id, e.trace_id, e.seq, e.kind, e.monotonic_ns, e.utc_ns,
-                        fields, e.event_version, e.policy_version)
-    return Envelope(item.instance, item.epoch, i, item.opened_ns, frozen, item.capture, item.required)
+    return fields

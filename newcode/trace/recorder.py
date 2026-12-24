@@ -4,7 +4,7 @@ from __future__ import annotations
 from asyncio import CancelledError
 from collections import deque
 from contextlib import contextmanager, suppress
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from threading import RLock
 from time import monotonic_ns, time_ns
@@ -97,7 +97,7 @@ class TraceRecorder:
                 self._scope.reset()
                 self.refused = min(2**63 - 1, self.refused + 1)
                 return None
-        _emit(turn, "trace.open")
+        _emit(turn, "trace.open", role="auxiliary" if auxiliary else "foreground")
         return turn
 
     @contextmanager
@@ -398,56 +398,112 @@ class Dispatch:
             self.queued.clear()
 
 
-# 只交接同步调用，不跨 yield。用原上下文的令牌验证领取者，复制上下文不能代领。
+def _missing(turn):
+    if turn is not None:
+        with turn._lock:
+            turn._loss()
+
+
+class ObserverScope:
+    """独立保留绑定归属，数据槽读写失败时也能屏蔽外层并登记缺口。"""
+
+    def __init__(self):
+        self._owner = ContextVar("trace_owner", default=None)
+
+    @contextmanager
+    def bind(self, variable, turn, value):
+        # 禁用时只遮蔽上下文，不分配也不传播空的轮次引用。
+        slot = [turn, value] if turn is not None else None
+        owner = token = None
+        try:
+            if slot or self._owner.get():
+                owner = self._owner.set(slot)
+            if slot:
+                slot.append(owner)
+            token = variable.set(slot)
+        except _OBSERVER_ERRORS:
+            if slot:
+                slot.clear()
+            _missing(turn)
+        try:
+            yield
+        finally:
+            # 先撤销所有副本，再恢复外层。业务异常原样穿过 yield。
+            if slot:
+                owner = slot[2]
+                slot.clear()
+            if token is not None:
+                try:
+                    variable.reset(token)
+                except _OBSERVER_ERRORS:
+                    _missing(turn)
+                    with ignore_read_errors:
+                        if variable.get() is slot:
+                            variable.set(None if token.old_value is Token.MISSING else token.old_value)
+            if owner is not None:
+                try:
+                    # read 可能在验证当前 Context 时换过令牌。
+                    self._owner.reset(owner)
+                except _OBSERVER_ERRORS:
+                    _missing(turn)
+                    with ignore_read_errors:
+                        self._owner.set(None if owner.old_value is Token.MISSING else owner.old_value)
+
+    def read(self, variable):
+        slot = None
+        try:
+            slot = self._owner.get()
+            value = variable.get()
+            if not slot:
+                return None
+            if value is not slot:
+                raise ValueError
+            # 复制的上下文即使在同一线程，也无法使用创建者的令牌。
+            try:
+                self._owner.reset(slot[2])
+            except ValueError:
+                return None
+            slot[2] = self._owner.set(slot)
+            return slot[1]
+        except _OBSERVER_ERRORS:
+            if slot:
+                _missing(slot[0])
+        return None
+
+
 _binding = ContextVar("trace_binding", default=None)
+_observers = ObserverScope()
 
 
 @contextmanager
 def bind_observer(target, turn, value, argument=None, *, reusable=False):
+    if turn is None:
+        with _observers.bind(_binding, None, None):
+            yield
+        return
     claimed = False
-    token = None
 
     def take():
-        nonlocal token, claimed
-        # reset 只在创建令牌的 Context 内成功。立即重新遮蔽外层，直到同步调用结束。
-        _binding.reset(token)
-        token = None
-        token = _binding.set(binding)
+        nonlocal claimed
         if claimed and not reusable:
-            with turn._lock:
-                turn._loss()
+            _missing(turn)
             return None
         claimed = True
         return value
 
-    binding = [target, argument, take] if turn is not None else []
-    previous = None
+    binding = (target, argument, take)
+    # 绑定或读取失败也会导致未领取，同一缺口只记一次。
+    lost = turn._lost
     try:
-        previous = _binding.get()
-        if binding or previous:
-            token = _binding.set(binding)
-    except _OBSERVER_ERRORS:
-        binding.clear()
-    try:
-        yield
+        with _observers.bind(_binding, turn, binding):
+            yield
     finally:
-        # 副本可能比业务对象活得更久。即使恢复失败也不得留下可用的观察器。
-        binding.clear()
-        try:
-            if token is not None:
-                _binding.reset(token)
-        except _OBSERVER_ERRORS:
-            claimed = False
-            with ignore_read_errors:
-                if _binding.get() is binding:
-                    _binding.set(previous)
-        if turn is not None and not claimed:
-            with turn._lock:
-                turn._loss()
+        if not claimed and turn._lost == lost:
+            _missing(turn)
 
 
 def take_observer(target, argument=None):
-    binding = _binding.get()
+    binding = _observers.read(_binding)
     if binding and binding[0] is target and binding[1] is argument:
         return binding[2]()
     return None

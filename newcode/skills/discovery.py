@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable
 
@@ -71,16 +72,18 @@ class SkillDiscovery:
             if item.is_symlink():
                 outcomes.append((None, SkillDiagnostic("skill_resource_unsafe", source)))
                 continue
-            if item.is_file() and item.suffix.casefold() == ".md":
+            if item.suffix.casefold() == ".md" and item.is_file():
                 entry = item
+                package = None
             elif item.is_dir() and (item / "SKILL.md").exists():
                 entry = item / "SKILL.md"
+                package = item
             else:
                 entry = None
             if entry is None:
                 continue
             try:
-                outcomes.append((self._metadata(source, root, entry, item if item.is_dir() else None), None))
+                outcomes.append((self._metadata(source, root, entry, package), None))
             except SkillValidationError as exc:
                 outcomes.append((None, SkillDiagnostic(exc.code, source)))
             except (OSError, UnicodeError, yaml.YAMLError):
@@ -88,14 +91,19 @@ class SkillDiscovery:
         return tuple(outcomes)
 
     def _metadata(self, source: SkillSource, outer_root: Path, entry: Path, package_root: Path | None) -> SkillMetadata:
-        if not _safe_file(entry, package_root or outer_root):
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode) or not _within_root(entry, package_root or outer_root):
             raise SkillValidationError("skill_resource_unsafe")
-        if entry.stat().st_size > MAX_SKILL_SOP_BYTES:
+        if info.st_size > MAX_SKILL_SOP_BYTES:
             raise SkillValidationError("skill_frontmatter_invalid")
-        text = entry.read_text(encoding="utf-8")
+        # 每轮仍读取最新内容。元数据与摘要取自同一份字节，解析保留通用换行语义。
+        raw = entry.read_bytes()
+        if len(raw) > MAX_SKILL_SOP_BYTES:
+            raise SkillValidationError("skill_frontmatter_invalid")
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         metadata = parse_frontmatter(_yaml_frontmatter(text))
         resources = _resource_index(package_root) if package_root is not None else ()
-        digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+        digest = hashlib.sha256(raw).hexdigest()
         return SkillMetadata(metadata, source, package_root or outer_root, entry, digest, resources)
 
 
@@ -109,7 +117,7 @@ def _yaml_frontmatter(text: str) -> object:
 
 
 def _resource_index(root: Path) -> tuple[SkillResource, ...]:
-    if not _safe_directory(root, root):
+    if not stat.S_ISDIR(root.lstat().st_mode) or not _within_root(root, root):
         raise SkillValidationError("skill_resource_unsafe")
     resources: list[SkillResource] = []
     try:
@@ -117,40 +125,33 @@ def _resource_index(root: Path) -> tuple[SkillResource, ...]:
     except OSError as exc:
         raise SkillValidationError("skill_resource_unsafe") from exc
     for path in paths:
-        if path.is_symlink():
-            raise SkillValidationError("skill_resource_unsafe")
-        if path.is_dir():
+        # lstat 不跟随链接，一次取得类型和大小。链接及特殊文件均拒绝。
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
             continue
-        if not _safe_file(path, root):
+        if not stat.S_ISREG(info.st_mode) or not _within_root(path, root):
             raise SkillValidationError("skill_resource_unsafe")
         relative = path.relative_to(root).as_posix()
         if relative == "SKILL.md":
             continue
-        resources.append(SkillResource(relative, "file", path.stat().st_size))
+        resources.append(SkillResource(relative, "file", info.st_size))
     rendered = "".join(f"{item.relative_path}\0{item.kind}\0{item.size_bytes}\n" for item in resources)
     if len(resources) > MAX_RESOURCE_ITEMS or len(rendered.encode("utf-8")) > MAX_RESOURCE_METADATA_BYTES:
         raise SkillValidationError("skill_resource_unsafe")
     return tuple(resources)
 
 
-def _safe_directory(path: Path, root: Path) -> bool:
-    return path.exists() and path.is_dir() and not path.is_symlink() and _within_root(path, root)
-
-
-def _safe_file(path: Path, root: Path) -> bool:
-    return path.exists() and path.is_file() and not path.is_symlink() and _within_root(path, root)
-
-
 def _within_root(path: Path, root: Path) -> bool:
     raw = Path(path).absolute()
     allowed = Path(root).resolve(strict=False)
     try:
-        raw.relative_to(allowed)
-        raw.resolve(strict=False).relative_to(allowed)
+        parts = raw.relative_to(allowed).parts
+        if path is not root:
+            raw.resolve(strict=False).relative_to(allowed)
     except ValueError:
         return False
     current = allowed
-    for component in raw.relative_to(allowed).parts:
+    for component in parts:
         current = current / component
         if current.is_symlink():
             return False

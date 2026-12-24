@@ -16,7 +16,6 @@ _REASONS = frozenset("final_answer max_iterations user_cancelled unknown_tool_li
 _FINISH = frozenset({"stop", "length", "content_filter", "tool_calls", "absent", "other"})
 _CALL = {"iteration": int, "index": int}
 _SCHEMA = {
-    "trace.open": {},
     "trace.seal": {"expected": int, "lost": int},
     "input.accepted": {"size": {"empty", "short", "medium", "long"},
                        "kind_of_input": {"plain", "review", "skill"}},
@@ -54,6 +53,9 @@ _SCHEMA = {
 def _extra(kind):
     from .usage import MODELS, PURPOSES, TOKENS
     purposes = PURPOSES | {"hook", "webhook"}
+    if kind == "trace.open":
+        # 兼容早期没有角色的开流记录。
+        return {}, {"role": {"foreground", "auxiliary"}}
     if kind == "snapshot":
         return ({**_CALL, "baseline":{"tracked","dirty","untracked","non_git","unknown"},
                  "change":{"create","modify","delete","unknown"}, "snapshot":"id",

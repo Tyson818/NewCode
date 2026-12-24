@@ -20,7 +20,20 @@ from .validation import valid_execution
 _ID = re.compile("[a-f0-9]{32}")
 _VISIBLE = " FROM traces t WHERE t.opened_ns>? AND t.expires_ns>? "
 _ORDER = " ORDER BY t.opened_ns DESC,t.trace_id DESC LIMIT 20"
+# 只在同一读事务的可见窗口内解析必需关系。写入后的逻辑到期无需等待下一笔清理。
+_WINDOW = """WITH visible AS (
+    SELECT t.*, CASE WHEN t.integrity='complete' AND EXISTS (
+        SELECT 1 FROM links l WHERE l.scope_id=t.scope_id AND l.trace_id=t.trace_id
+        AND NOT EXISTS (SELECT 1 FROM traces c WHERE c.scope_id=l.scope_id AND c.trace_id=l.child
+            AND c.integrity='complete' AND c.opened_ns>?1 AND c.expires_ns>?2)
+    ) THEN 'partial' ELSE t.integrity END AS effective
+    FROM traces t WHERE t.opened_ns>?1 AND t.expires_ns>?2
+) """
+# 旧流无角色时，只有完整且没有子流关系的 Agent 输入可以回溯认定为前台。
 _FOREGROUND = """AND EXISTS (SELECT 1 FROM events e WHERE e.trace_id=t.trace_id
+    AND e.scope_id=t.scope_id AND e.seq=1 AND e.kind='trace.open'
+    AND (json_extract(e.payload,'$.role')='foreground' OR (e.payload='{}' AND t.integrity='complete')))
+    AND EXISTS (SELECT 1 FROM events e WHERE e.trace_id=t.trace_id
     AND e.scope_id=t.scope_id AND e.kind='input.accepted')
     AND NOT EXISTS (SELECT 1 FROM events e WHERE e.trace_id=t.trace_id
     AND e.scope_id=t.scope_id AND e.kind='relation')"""
@@ -51,11 +64,11 @@ def _events(db, key):
 
 def _task_times(db, scope, task, bounds):
     # scope_id 在进程内创建，显式续接不会跨 scope。这里只算可见前台窗口。
-    turns = db.execute("""SELECT t.trace_id, t.integrity, e.kind, e.monotonic_ns
-            FROM traces t JOIN events e USING(scope_id,trace_id)
-            WHERE t.scope_id=? AND t.task_id=? AND t.opened_ns>? AND t.expires_ns>?
+    turns = db.execute(_WINDOW + """SELECT t.trace_id, t.effective, e.kind, e.monotonic_ns
+            FROM visible t JOIN events e USING(scope_id,trace_id)
+            WHERE t.scope_id=? AND t.task_id=? """ + _FOREGROUND + """
             AND e.kind IN ('input.accepted','agent.terminal')
-            ORDER BY t.trace_id,e.seq LIMIT 257""", (scope,task,*bounds)).fetchall()
+            ORDER BY t.trace_id,e.seq LIMIT 257""", (*bounds, scope, task)).fetchall()
     if not turns or len(turns)>256 or len(turns)%2:
         return None
     spans = []
@@ -88,11 +101,8 @@ def _entry(db, row, domain, bounds, detail):
                 or any(e.seq != n for n, e in enumerate(events, 1))
                 or not valid_execution(events[2:-1], events[1].kind == "flow.begin")))):
         integrity = "damaged"
-    if integrity == "complete" and db.execute("""SELECT 1 FROM links l WHERE scope_id=? AND trace_id=?
-            AND NOT EXISTS(SELECT 1 FROM traces c WHERE c.scope_id=l.scope_id AND c.trace_id=l.child
-              AND c.integrity='complete' AND c.opened_ns>? AND c.expires_ns>?) LIMIT 1""",
-                                              (*key, *bounds)).fetchone():
-        integrity = "partial"
+    if integrity == "complete":
+        integrity = row["effective"]
     result = dict(trace_id=key[1], origin=domain, opened_ns=_number(row["opened_ns"]),
                   integrity=integrity, outcome=outcome, usage=usage.totals(events),
                   conflicts=sum(e.fields.get("quality") == "conflict" for e in events))
@@ -109,17 +119,16 @@ def _entry(db, row, domain, bounds, detail):
     links = {e.fields["link"] for e in events if e.kind == "dispatch"}
     children, resolved = [], set()
     if links:
-        for trace, payload, state in db.execute("""SELECT t.trace_id,e.payload,t.integrity
-                FROM events e JOIN traces t USING(scope_id,trace_id)
-                WHERE e.kind='relation' AND t.opened_ns>? AND t.expires_ns>?
+        for trace, payload, state in db.execute(_WINDOW + """SELECT t.trace_id,e.payload,t.effective
+                FROM events e JOIN visible t USING(scope_id,trace_id)
+                WHERE e.kind='relation'
                 ORDER BY t.opened_ns DESC,t.trace_id DESC""", bounds):
             rel = validate("relation", json.loads(payload, object_pairs_hook=_unique))
             if rel["parent"] == key[1] and rel["link"] in links:
-                children.append(_id(trace))
+                if len(children) < 20:
+                    children.append(_id(trace))
                 if state == "complete":
                     resolved.add(rel["link"])
-                if len(children) == 20:
-                    break
     timeline = []
     for e in events[:128]:
         values = dict(e.fields)
@@ -135,7 +144,8 @@ def _entry(db, row, domain, bounds, detail):
     result["flow_outcome"] = next((e.fields["state"] for e in events if e.kind=="flow.end"), None)
     result["coverage"] = dict(input_semantics="not_retained", independent_verification="unknown")
     result["permissions"] = {
-        "policy_deny":sum(e.kind=="permission.decision" and e.fields["decision"]=="deny" for e in events),
+        "policy_deny":sum(e.kind=="permission.decision" and e.fields["decision"]=="deny"
+                          and e.fields["layer"] != "hitl_confirmation" for e in events),
         "user_deny":sum(e.kind=="confirmation.end" and e.fields["cause"]=="user_denied" for e in events),
         "confirmations":sum(e.kind=="confirmation.begin" for e in events),
     }
@@ -155,7 +165,7 @@ def _query(db, binding, action, trace_id):
     now = time_ns()
     bounds = max(_number(cutoff), now-binding.days*DAY), max(now, _number(observed))
     if action == "status":
-        counts = dict(db.execute("SELECT integrity,count(*)" + _VISIBLE + "GROUP BY integrity", bounds))
+        counts = dict(db.execute(_WINDOW + "SELECT effective,count(*) FROM visible GROUP BY effective", bounds))
         if not counts.keys() <= {"open","partial","complete","damaged"}:
             raise ValueError
         auxiliary = db.execute("SELECT t.trace_id" + _VISIBLE + """AND EXISTS (
@@ -165,9 +175,9 @@ def _query(db, binding, action, trace_id):
                     auxiliary_latest=[_id(item[0]) for item in auxiliary],
                     visible=counts, process_loss="unknown")
     if action == "list":
-        rows = db.execute("SELECT t.*" + _VISIBLE + _FOREGROUND + _ORDER, bounds)
+        rows = db.execute(_WINDOW + "SELECT t.* FROM visible t WHERE 1 " + _FOREGROUND + _ORDER, bounds)
     else:
-        rows = db.execute("SELECT t.*" + _VISIBLE + "AND t.trace_id=? LIMIT 2", (*bounds, trace_id))
+        rows = db.execute(_WINDOW + "SELECT * FROM visible WHERE trace_id=? LIMIT 2", (*bounds, trace_id))
     return [_entry(db, row, binding.domain, bounds, action == "show") for row in rows]
 
 
